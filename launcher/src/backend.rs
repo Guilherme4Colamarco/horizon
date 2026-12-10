@@ -2477,6 +2477,55 @@ pub fn set_prepare_step(step: PrepareStep) {
     PREPARE_STEP.store(step as usize, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Seed the client libraries an installation never fetched — Prism skips some native jars
+/// (#1487) — into the linked install from Mojang's public repository, before the preparer runs:
+/// an import without a jar stops the whole preparation, and both preparers read this folder. The
+/// list comes from the manifest's own `libraries` (same rules prepare applies), each jar is
+/// checked against the sha1 of the pinned version JSON, and the host is restricted to
+/// libraries.minecraft.net — a list built from manifest libraries cannot contain game jars.
+/// A library that is already whole is skipped; a failed fetch is a log line, not an error, so the
+/// preparer still reports what it truly needs.
+fn seed_missing_libraries(
+    linked: &Path,
+    manifest: &serde_json::Value,
+    fetch: sources::Fetch,
+    log: &dyn Fn(String),
+) {
+    let Ok(needed) = prepare::artifacts::needed_client_libraries(manifest) else {
+        // A rewritten manifest (Prism's own JSON) has no per-library path: the import normalizes it.
+        return;
+    };
+    for (name, path, sha1, url) in needed {
+        if !url.starts_with("https://libraries.minecraft.net/") {
+            continue;
+        }
+        let Some(relative) = prepare::artifacts::safe_relative(&path) else {
+            continue;
+        };
+        let target = linked.join("libraries").join(relative);
+        if target.is_file() && sources::sha1_file(&target).as_deref() == Some(sha1.as_str()) {
+            continue;
+        }
+        match sources::fetch_checked(fetch, &url, &sha1) {
+            Ok(body) => {
+                let write = || -> std::io::Result<()> {
+                    let partial = target.with_file_name(format!(
+                        "{}.partial",
+                        target.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    fs::write(&partial, &body)?;
+                    fs::rename(&partial, &target)
+                };
+                match write() {
+                    Ok(()) => log(format!("Fetched the {name} the installation was missing")),
+                    Err(e) => log(format!("Could not seed {name}: {e}")),
+                }
+            }
+            Err(e) => log(format!("Could not seed {name}: {e}")),
+        }
+    }
+}
+
 /// Checks what the preparation needs and picks how to run it. PLAY.txt describes the same
 /// steps: the player's own launcher install, the server jar from that version's own json, and
 /// Java (and Python, for versions before horizon-prepare). Also returns the Minecraft folder
@@ -2494,6 +2543,16 @@ pub fn preparer(
     let reused = prepare::artifacts::reuse_imported(&dir, &|line| log(line.to_string()))?;
     let chosen = minecraft.to_path_buf();
     // Resolved even when the game files are reused: the assets still come from the install.
+    // Lifted above the folder resolution: seeding the linked install fetches through them too.
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        get(url)?
+            .into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        Ok(body)
+    };
+    let linked = data_dir().join("linked-minecraft");
     let minecraft = {
         let pins = read_json(&dir.join("research-lock.json"))
             .and_then(|lock| sources::Pins::read(&lock))
@@ -2505,15 +2564,6 @@ pub fn preparer(
                 .map(|f| sources::known_folders(sources::Os::current(), &f))
                 .unwrap_or_default(),
         );
-        let fetch = |url: &str| -> Result<Vec<u8>, String> {
-            let mut body = Vec::new();
-            get(url)?
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
-            Ok(body)
-        };
-        let linked = data_dir().join("linked-minecraft");
         if from == MinecraftFrom::Mojang {
             // Straight from Mojang (what is already there and whole is kept), for an owner only.
             download_for_owner(&pins, &own, &fetch, log)
@@ -2571,24 +2621,32 @@ pub fn preparer(
     let jar = data_dir()
         .join("server-jars")
         .join(format!("{version}.jar"));
-    if !reused && !jar.exists() {
+    if !reused {
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        let url = json["downloads"]["server"]["url"]
-            .as_str()
-            .ok_or_else(|| format!("{} has no server download", manifest.display()))?;
-        log(format!("Downloading the {version} server jar from Mojang"));
-        fs::create_dir_all(jar.parent().unwrap()).map_err(|e| e.to_string())?;
-        let mut body = Vec::new();
-        get(url)?
-            .into_reader()
-            .read_to_end(&mut body)
-            .map_err(|e| e.to_string())?;
-        let partial = jar.with_extension("partial");
-        fs::write(&partial, body)
-            .and_then(|_| fs::rename(&partial, &jar))
-            .map_err(|e| e.to_string())?;
+        // Before the preparer runs: an import without a jar stops the whole preparation, and both
+        // preparers read this folder. The linked install is Horizon's, so a library it never
+        // fetched is added there; a player's own game folder is left alone.
+        if minecraft == linked {
+            seed_missing_libraries(&linked, &json, &fetch, log);
+        }
+        if !jar.exists() {
+            let url = json["downloads"]["server"]["url"]
+                .as_str()
+                .ok_or_else(|| format!("{} has no server download", manifest.display()))?;
+            log(format!("Downloading the {version} server jar from Mojang"));
+            fs::create_dir_all(jar.parent().unwrap()).map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            get(url)?
+                .into_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| e.to_string())?;
+            let partial = jar.with_extension("partial");
+            fs::write(&partial, body)
+                .and_then(|_| fs::rename(&partial, &jar))
+                .map_err(|e| e.to_string())?;
+        }
     }
     if let Some(binary) = binary {
         if prepare::sources_sha256(&dir.join(PREPARER_CRATE)).as_deref()
@@ -4687,6 +4745,57 @@ mod tests {
         std::fs::write(dir.join("versions/26.3/26.3.jar"), "local").unwrap();
         assert!(super::install_has_26_3(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Seeding adds what's missing from Mojang's library host, checks sha1, and touches nothing
+    /// that exists or lives anywhere else — never the game jars.
+    #[test]
+    fn seed_fetches_only_missing_mojang_libraries() {
+        use sha1::{Digest, Sha1};
+        let body = b"native jar bytes";
+        let checksum: String = {
+            let mut hasher = Sha1::new();
+            hasher.update(body);
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let dir = std::env::temp_dir().join(format!("horizon-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("libraries/com/mojang/whole/1")).unwrap();
+        std::fs::write(dir.join("libraries/com/mojang/whole/1/whole-1.jar"), body).unwrap();
+
+        let manifest = serde_json::json!({
+            "libraries": [
+                {"name": "com.mojang:has:1", "downloads": {"artifact": {
+                    "path": "com/mojang/has/1/has-1.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/com/mojang/has/1/has-1.jar"}}},
+                {"name": "com.mojang:whole:1", "downloads": {"artifact": {
+                    "path": "com/mojang/whole/1/whole-1.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/com/mojang/whole/1/whole-1.jar"}}},
+                {"name": "com.mojang:evil:1", "downloads": {"artifact": {
+                    "path": "com/mojang/evil/1/evil-1.jar",
+                    "sha1": checksum,
+                    "url": "https://evil.example/com/mojang/evil/1/evil-1.jar"}}}
+            ]
+        });
+        let fetched = std::sync::atomic::AtomicUsize::new(0);
+        let fetch: sources::Fetch = &move |_url: &str| {
+            fetched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(body.to_vec())
+        };
+        let logs = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| logs.lock().expect("log lock").push(line);
+        super::seed_missing_libraries(&dir, &manifest, fetch, &log);
+
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::Relaxed), 1, "only the missing jar");
+        assert_eq!(
+            std::fs::read(dir.join("libraries/com/mojang/has/1/has-1.jar")).unwrap(),
+            body
+        );
+        assert!(!dir.join("libraries/com/mojang/evil/1/evil-1.jar").exists());
+        assert!(logs.lock().expect("log lock").iter().any(|l| l.starts_with("Fetched the com.mojang:has:1")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
     use std::cmp::Ordering::*;
