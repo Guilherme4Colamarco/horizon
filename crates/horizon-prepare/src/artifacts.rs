@@ -939,6 +939,22 @@ fn client_library_artifacts(manifest: &Value) -> Result<Vec<(&str, &Value)>, Str
     Ok(artifacts)
 }
 
+/// What the machine needs of the manifest's client libraries: each Maven name with its
+/// download's `(path, sha1, url)`. A launcher may seed these into an install that never
+/// fetched them (Prism skips some native jars, #1487); the game jars themselves are not here.
+pub fn needed_client_libraries(
+    manifest: &Value,
+) -> Result<Vec<(&str, String, String, String)>, String> {
+    client_library_artifacts(manifest)?
+        .into_iter()
+        .map(|(name, artifact)| {
+            let (path, sha1) = artifact_fields(artifact)?;
+            let url = artifact.get("url").and_then(Value::as_str).unwrap_or_default();
+            Ok((name, path.to_string(), sha1.to_string(), url.to_string()))
+        })
+        .collect()
+}
+
 /// Netty's native transports (`io.netty:netty-transport-native-kqueue:4.2.16.Final:osx-aarch_64`,
 /// the epoll ones on Linux): the game uses one when it loads and Netty NIO otherwise
 /// (`EventLoopGroupHolder.remote` asks `KQueue.isAvailable()`, then `Epoll.isAvailable()`), and
@@ -953,7 +969,7 @@ fn runs_without(name: &str) -> bool {
 }
 
 /// A relative path with only normal components and forward slashes, from a manifest or bundle.
-pub(crate) fn safe_relative(path: &str) -> Option<PathBuf> {
+pub fn safe_relative(path: &str) -> Option<PathBuf> {
     if path.contains('\\') || path.starts_with('/') {
         return None;
     }
@@ -2302,6 +2318,29 @@ mod tests {
         ] {
             assert!(!runs_without(required), "{required}");
         }
+    }
+
+    /// The seedable list keeps this machine's libraries with their download fields, and drops
+    /// what the manifest's rules disallow.
+    #[test]
+    fn needed_libraries_carry_their_download() {
+        let manifest = pyjson::loads(
+            "{\"libraries\":[\
+               {\"name\":\"com.mojang:jtracy:1.14.38:natives-other-test\",\
+                \"rules\":[{\"action\":\"allow\",\"os\":{\"name\":\"impossible-os\"}}],\
+                \"downloads\":{\"artifact\":{\"path\":\"p\",\"sha1\":\"aa\",\"url\":\"u\"}}},\
+               {\"name\":\"com.mojang:logging:1.7.12\",\
+                \"downloads\":{\"artifact\":{\"path\":\"com/mojang/logging/1.7.12/logging-1.7.12.jar\",\"sha1\":\"bb\",\"url\":\"https://libraries.minecraft.net/com/mojang/logging/1.7.12/logging-1.7.12.jar\"}}}\
+             ]}",
+        )
+        .unwrap();
+        let mut needed = needed_client_libraries(&manifest).unwrap();
+        assert_eq!(needed.len(), 1, "the other OS's library is not needed here");
+        let (name, path, sha1, url) = needed.pop().unwrap();
+        assert_eq!(name, "com.mojang:logging:1.7.12");
+        assert_eq!(path, "com/mojang/logging/1.7.12/logging-1.7.12.jar");
+        assert_eq!(sha1, "bb");
+        assert!(url.starts_with("https://libraries.minecraft.net/"));
     }
 
     #[test]

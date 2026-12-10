@@ -71,7 +71,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let output = File::create(&args[3])?;
     let mut writer = StoneWriter::new(output, StoneHeaderV1FileType::Binary)?;
     writer.add_payload(meta.as_slice())?;
-    let size: u64 = files.iter().map(|(_, data, _)| data.len() as u64).sum();
+    let size: u64 = {
+        // The content stream holds one copy of each payload, so the declared size has to be
+        // the unique bytes: a duplicated file would make the written stream shorter than
+        // what the encoder promises, and the reader would see a truncated index.
+        let mut unique = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, data, _) in &files {
+            if seen.insert(data.as_slice()) {
+                unique.push(data.len() as u64);
+            }
+        }
+        unique.iter().sum()
+    };
     let mut writer = writer.with_content(Cursor::new(Vec::new()), Some(size), 1)?;
     let mut layouts = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -119,12 +131,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("missing content")?;
     let mut bytes = Vec::new();
     reader.unpack_content(content, &mut bytes)?;
+    let index_end = index.body.iter().map(|e| e.end).max().unwrap_or(0);
+    if bytes.len() as u64 != size || index_end as u64 != size {
+        return Err(format!(
+            "content stream mismatch: {} unpacked, index ends at {index_end}, {} declared",
+            bytes.len(),
+            size
+        )
+        .into());
+    }
     for entry in &index.body {
         let mut hash = StoneDigestWriterHasher::new();
         hash.update(
             bytes
                 .get(entry.start as usize..entry.end as usize)
-                .ok_or("invalid content range")?,
+                .ok_or_else(|| format!(
+                    "invalid content range {}..{} in {} bytes",
+                    entry.start,
+                    entry.end,
+                    bytes.len()
+                ))?,
         );
         if hash.digest128() != entry.digest {
             return Err("content digest mismatch".into());
