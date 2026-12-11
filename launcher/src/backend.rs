@@ -11,6 +11,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub const REPO: &str = "horizon-rust/horizon";
+/// The repo this launcher's own updates come from: Guilherme's fork, whose `offline-v*` releases
+/// are the offline packages. Upstream `launcher@` tags are never offered here, so an update can't
+/// replace the offline changes; credits, links and engine/nightly downloads still use REPO.
+pub const UPDATE_REPO: &str = "Guilherme4Colamarco/horizon";
 pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
@@ -678,9 +682,30 @@ fn release_list() -> Result<serde_json::Value, String> {
 }
 
 /// The releases in `list` whose tag passes `keep`, newest first, with the asset named `asset`.
-pub(crate) fn parse_releases(
+/// The asset `name` in a release, or None when it doesn't carry it.
+/// The asset named `asset` in `release`, or None. Exact name, no format fallback.
+fn pick_named(release: &serde_json::Value, asset: &str) -> Option<(String, u64)> {
+    let found = release["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"].as_str() == Some(asset))?;
+    Some((
+        found["browser_download_url"].as_str()?.to_string(),
+        found["size"].as_u64()?,
+    ))
+}
+
+/// No asset at all: every release comes back without one (no build for this platform).
+fn pick_none(_release: &serde_json::Value, _asset: &str) -> Option<(String, u64)> {
+    None
+}
+
+/// The releases in `list` that pass `keep`, with the asset `pick` chooses (the platform's own
+/// name, exactly — no format fallback), newest first.
+fn parse_releases_picking(
     list: &serde_json::Value,
-    asset: Option<&str>,
+    pick: fn(&serde_json::Value, &str) -> Option<(String, u64)>,
+    asset_name: &str,
     keep: fn(&str) -> bool,
 ) -> Vec<Release> {
     let mut out = Vec::new();
@@ -689,14 +714,6 @@ pub(crate) fn parse_releases(
         if r["draft"].as_bool().unwrap_or(false) || !keep(tag) {
             continue;
         }
-        let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-            (Some(a["name"].as_str()?) == asset).then(|| {
-                Some((
-                    a["browser_download_url"].as_str()?.to_string(),
-                    a["size"].as_u64()?,
-                ))
-            })?
-        });
         out.push(Release {
             tag: tag.into(),
             name: r["name"].as_str().unwrap_or_default().into(),
@@ -712,13 +729,24 @@ pub(crate) fn parse_releases(
                 .and_then(|d| d.get(11..16))
                 .unwrap_or_default()
                 .into(),
-            asset: found,
+            asset: pick(r, asset_name),
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
         });
     }
     out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
     out
+}
+
+pub(crate) fn parse_releases(
+    list: &serde_json::Value,
+    asset: Option<&str>,
+    keep: fn(&str) -> bool,
+) -> Vec<Release> {
+    match asset {
+        Some(asset) => parse_releases_picking(list, pick_named, asset, keep),
+        None => parse_releases_picking(list, pick_none, "", keep),
+    }
 }
 
 fn is_launcher_tag(tag: &str) -> bool {
@@ -778,39 +806,44 @@ fn game_releases_with(
     out
 }
 
-/// The launcher releases in `list` (the newest 100 releases). Game releases come out several times
-/// a day, so the newest launcher release can be older than all of those: then the newest
-/// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
-/// public release).
-fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
-    launcher_releases_in_with(list, |url| crate::github::json(&url))
-}
-
-fn launcher_releases_in_with(
+/// The launcher releases for `repo` in `list` (the newest 100), or, when none carries this
+/// platform's asset, the newest tags under `prefixes` looked up one by one (a draft's tag is
+/// skipped: it has no public release). The fork's offline-v* and the upstream launcher@/launcher-v
+/// share it; only the repo, asset name and tag predicate differ.
+fn launcher_releases_in_repo(
+    repo: &str,
     list: &serde_json::Value,
     json: impl Fn(String) -> Result<serde_json::Value, String>,
+    pick: fn(&serde_json::Value, &str) -> Option<(String, u64)>,
+    asset: &str,
+    keep: fn(&str) -> bool,
+    prefixes: &[&str],
 ) -> Vec<Release> {
-    let found = parse_releases(list, launcher_asset(), is_launcher_tag);
+    let found = parse_releases_picking(list, pick, asset, keep);
     if found.iter().any(|r| r.asset.is_some()) {
         return found;
     }
-    let api = format!("https://api.github.com/repos/{REPO}");
+    let api = format!("https://api.github.com/repos/{repo}");
     let mut tags = Vec::new();
-    for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
-        // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
+    for prefix in prefixes {
+        // Every `launcher@` is newer than every `launcher-v`: those only when there is none.
         if tags.is_empty() {
             if let Ok(refs) = json(format!("{api}/git/matching-refs/tags/{prefix}")) {
-                tags = newest_launcher_tags(&refs);
+                tags = refs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
+                    .filter(|t| keep(t))
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                tags.sort_by(|a, b| compare_versions(b, a));
             }
         }
     }
     for tag in tags.into_iter().take(3) {
         if let Ok(release) = json(format!("{api}/releases/tags/{tag}")) {
-            let one = parse_releases(
-                &serde_json::json!([release]),
-                launcher_asset(),
-                is_launcher_tag,
-            );
+            let one = parse_releases_picking(&serde_json::json!([release]), pick, asset, keep);
             if one.iter().any(|r| r.asset.is_some()) {
                 return one;
             }
@@ -819,7 +852,26 @@ fn launcher_releases_in_with(
     found
 }
 
-/// The launcher tags in GitHub's matching-refs answer, newest first.
+/// The upstream channel, for the tests: same lookup, against `horizon-rust/horizon` and the
+/// upstream asset names. Production never asks it, so an update can't come from there.
+#[cfg(test)]
+fn launcher_releases_in_with(
+    list: &serde_json::Value,
+    json: impl Fn(String) -> Result<serde_json::Value, String>,
+) -> Vec<Release> {
+    let asset = launcher_asset().unwrap_or("unsupported");
+    launcher_releases_in_repo(
+        REPO,
+        list,
+        json,
+        pick_named,
+        asset,
+        is_launcher_tag,
+        &[LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX],
+    )
+}
+
+#[cfg(test)]
 fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
     let mut tags: Vec<String> = refs
         .as_array()
@@ -831,6 +883,49 @@ fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
         .collect();
     tags.sort_by(|a, b| compare_versions(b, a));
     tags
+}
+
+/// An offline package tag: `offline-vX.Y.Z`, the name offline-release.yml publishes.
+fn is_offline_launcher_tag(tag: &str) -> bool {
+    tag.strip_prefix("offline-v")
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        && launcher_version(tag).is_some()
+}
+
+/// The offline package for this machine: the workflow renames the launcher assets to
+/// `horizon-offline*`, keeping the AppImage name when running from one.
+fn offline_launcher_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") if appimage_path().is_some() => Some("horizon-offline.AppImage"),
+        ("linux", "x86_64") => Some("horizon-offline-linux-x86_64.tar.gz"),
+        ("windows", "x86_64") => Some("horizon-offline-windows-x64.zip"),
+        ("windows", "aarch64") => Some("horizon-offline-windows-arm64.zip"),
+        ("macos", "aarch64") => Some("horizon-offline-macos-arm64.zip"),
+        ("macos", "x86_64") => Some("horizon-offline-macos-x64.zip"),
+        _ => None,
+    }
+}
+
+/// The fork's `offline-v*` launcher releases, newest first, with this machine's offline asset.
+/// An unreachable fork offers no launcher update (never an upstream one, which could replace the
+/// offline changes); the game updates still stand.
+fn launcher_releases_offline() -> Vec<Release> {
+    let Some(asset) = offline_launcher_asset() else {
+        return Vec::new();
+    };
+    let api = format!("https://api.github.com/repos/{UPDATE_REPO}");
+    let Ok(list) = crate::github::json(&format!("{api}/releases?per_page=100")) else {
+        return Vec::new();
+    };
+    launcher_releases_in_repo(
+        UPDATE_REPO,
+        &list,
+        |url| crate::github::json(&url),
+        pick_named,
+        asset,
+        is_offline_launcher_tag,
+        &["offline-v"],
+    )
 }
 
 /// The newest Horizon release that has a build for this platform.
@@ -2477,6 +2572,81 @@ pub fn set_prepare_step(step: PrepareStep) {
     PREPARE_STEP.store(step as usize, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Seed the client libraries an installation never fetched — Prism skips some native jars
+/// (#1487) — into the linked install from Mojang's public repository, before the preparer runs:
+/// an import without a jar stops the whole preparation, and both preparers read this folder. The
+/// list comes from the manifest's own `libraries` (same rules prepare applies), each jar is
+/// checked against the sha1 of the pinned version JSON, and the host is restricted to
+/// libraries.minecraft.net — a list built from manifest libraries cannot contain game jars.
+/// A library that is already whole is skipped; a failed fetch is a log line, not an error, so the
+/// preparer still reports what it truly needs.
+fn seed_missing_libraries(
+    linked: &Path,
+    manifest: &serde_json::Value,
+    fetch: sources::Fetch,
+    log: &dyn Fn(String),
+) {
+    // horizon-prepare parses JSON with its own pyjson::Value, not serde_json: convert via text.
+    let Ok(json) = prepare::pyjson::loads(&manifest.to_string()) else {
+        log("Could not seed libraries: the manifest is not JSON".into());
+        return;
+    };
+    let Ok(needed) = prepare::artifacts::needed_client_libraries(&json) else {
+        // The manifest has no per-library downloads (a launcher rewrite): nothing seedable.
+        log("Could not seed libraries: the manifest has no per-library downloads".into());
+        return;
+    };
+    if needed.is_empty() {
+        // Libraries exist but none carries a download: same silent-nothing trap, reported.
+        log("Could not seed libraries: no library in the manifest has a download".into());
+        return;
+    }
+    for (name, path, sha1, url) in needed {
+        if prepare::artifacts::runs_without(name) {
+            // Mirror prepare: netty native transports are optional for the game, so seeding
+            // them would change behaviour the original prepare didn't have.
+            log(format!("Not seeded {name}: optional for the game (netty native transport)"));
+            continue;
+        }
+        if url.is_empty() {
+            log(format!("Skipped {name}: the manifest has no download url"));
+            continue;
+        }
+        if !url.starts_with("https://libraries.minecraft.net/") {
+            log(format!("Skipped {name}: host not allowlisted ({url})"));
+            continue;
+        }
+        let Some(relative) = prepare::artifacts::safe_relative(&path) else {
+            log(format!("Skipped {name}: unsafe path in the manifest"));
+            continue;
+        };
+        let target = linked.join("libraries").join(relative);
+        if target.is_file() && sources::sha1_file(&target).as_deref() == Some(sha1.as_str()) {
+            continue;
+        }
+        match sources::fetch_checked(fetch, &url, &sha1) {
+            Ok(body) => {
+                let write = || -> std::io::Result<()> {
+                    if let Some(dir) = target.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    let partial = target.with_file_name(format!(
+                        "{}.partial",
+                        target.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    fs::write(&partial, &body)?;
+                    fs::rename(&partial, &target)
+                };
+                match write() {
+                    Ok(()) => log(format!("Fetched the {name} the installation was missing")),
+                    Err(e) => log(format!("Could not seed {name}: {e}")),
+                }
+            }
+            Err(e) => log(format!("Could not seed {name}: {e}")),
+        }
+    }
+}
+
 /// Checks what the preparation needs and picks how to run it. PLAY.txt describes the same
 /// steps: the player's own launcher install, the server jar from that version's own json, and
 /// Java (and Python, for versions before horizon-prepare). Also returns the Minecraft folder
@@ -2494,6 +2664,16 @@ pub fn preparer(
     let reused = prepare::artifacts::reuse_imported(&dir, &|line| log(line.to_string()))?;
     let chosen = minecraft.to_path_buf();
     // Resolved even when the game files are reused: the assets still come from the install.
+    // Lifted above the folder resolution: seeding the linked install fetches through them too.
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        get(url)?
+            .into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        Ok(body)
+    };
+    let linked = data_dir().join("linked-minecraft");
     let minecraft = {
         let pins = read_json(&dir.join("research-lock.json"))
             .and_then(|lock| sources::Pins::read(&lock))
@@ -2505,15 +2685,6 @@ pub fn preparer(
                 .map(|f| sources::known_folders(sources::Os::current(), &f))
                 .unwrap_or_default(),
         );
-        let fetch = |url: &str| -> Result<Vec<u8>, String> {
-            let mut body = Vec::new();
-            get(url)?
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
-            Ok(body)
-        };
-        let linked = data_dir().join("linked-minecraft");
         if from == MinecraftFrom::Mojang {
             // Straight from Mojang (what is already there and whole is kept), for an owner only.
             download_for_owner(&pins, &own, &fetch, log)
@@ -2571,24 +2742,42 @@ pub fn preparer(
     let jar = data_dir()
         .join("server-jars")
         .join(format!("{version}.jar"));
-    if !reused && !jar.exists() {
+    if !reused {
+        let pins = read_json(&dir.join("research-lock.json"))
+            .and_then(|lock| sources::Pins::read(&lock))
+            .ok_or("The version's research-lock.json doesn't pin the Minecraft files")?;
+        if minecraft == linked {
+            // The linked manifest can be a launcher rewrite that drops each library's downloads;
+            // replace it with the pinned official one so the seed (and the prepare) agree.
+            if let Err(e) = sources::fetch_manifest(&pins, &manifest, &fetch, log) {
+                log(format!("Could not use the pinned {version} manifest: {e}"));
+            }
+        }
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        let url = json["downloads"]["server"]["url"]
-            .as_str()
-            .ok_or_else(|| format!("{} has no server download", manifest.display()))?;
-        log(format!("Downloading the {version} server jar from Mojang"));
-        fs::create_dir_all(jar.parent().unwrap()).map_err(|e| e.to_string())?;
-        let mut body = Vec::new();
-        get(url)?
-            .into_reader()
-            .read_to_end(&mut body)
-            .map_err(|e| e.to_string())?;
-        let partial = jar.with_extension("partial");
-        fs::write(&partial, body)
-            .and_then(|_| fs::rename(&partial, &jar))
-            .map_err(|e| e.to_string())?;
+        // Before the preparer runs: an import without a jar stops the whole preparation, and both
+        // preparers read this folder. The linked install is Horizon's, so a library it never
+        // fetched is added there; a player's own game folder is left alone.
+        if minecraft == linked {
+            seed_missing_libraries(&linked, &json, &fetch, log);
+        }
+        if !jar.exists() {
+            let url = json["downloads"]["server"]["url"]
+                .as_str()
+                .ok_or_else(|| format!("{} has no server download", manifest.display()))?;
+            log(format!("Downloading the {version} server jar from Mojang"));
+            fs::create_dir_all(jar.parent().unwrap()).map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            get(url)?
+                .into_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| e.to_string())?;
+            let partial = jar.with_extension("partial");
+            fs::write(&partial, body)
+                .and_then(|_| fs::rename(&partial, &jar))
+                .map_err(|e| e.to_string())?;
+        }
     }
     if let Some(binary) = binary {
         if prepare::sources_sha256(&dir.join(PREPARER_CRATE)).as_deref()
@@ -3392,13 +3581,15 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
         .cloned()
 }
 
-/// Load the game's release list and both update kinds from the same GitHub response.
-/// Publish the game releases before any fallback lookups for older launcher tags, so those
-/// lookups cannot hold up the release pages or opening animation. A list error reaches both.
+/// Load the game's release list from upstream and the launcher's from the fork's `offline-v*`
+/// releases. The launcher channel never points at upstream `launcher@`, so an update can't
+/// replace the offline changes; an unreachable fork only means "no launcher update". Games are
+/// published before the fork lookup, so it can't hold up the release pages or the opening
+/// animation. A game-list error reaches both.
 pub fn releases_and_updates(
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    releases_and_updates_with(release_list, installed, |_list| launcher_releases_offline(), on_releases)
 }
 
 fn releases_and_updates_with(
@@ -3443,7 +3634,8 @@ fn architecture_update(releases: &[Release], installed: &[String]) -> Option<Rel
     needs_game_architecture_install(&tag, release).then(|| release.clone())
 }
 
-/// A fresh release-list request for both kinds of update (plus older-launcher fallback if needed).
+/// A fresh release-list request for the game updates and the launcher's fork `offline-v*`
+/// (plus older-tag fallback if needed).
 pub fn check_updates() -> Result<Updates, String> {
     releases_and_updates(|_| {})
 }
@@ -3999,7 +4191,19 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
     {
         return Ok(None);
     }
-    let sha256 = signed_digest(&release.tag, launcher_asset().unwrap_or_default())?;
+    let sha256 = if is_offline_launcher_tag(&release.tag) {
+        // The fork's offline packages are signed in the fork, not upstream.
+        let asset = url.rsplit('/').next().unwrap_or_default();
+        crate::signed::digest_in(
+            UPDATE_REPO,
+            &release.tag,
+            asset,
+            &horizon_release_sign::trusted_keys(),
+            fetch_small,
+        )?
+    } else {
+        signed_digest(&release.tag, launcher_asset().unwrap_or_default())?
+    };
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     let stage = new_stage_folder(&work)?;
@@ -4048,8 +4252,19 @@ fn fill_stage(
             return staged(new);
         }
     }
+    // Offline packages ship `horizon-offline` (Windows: `.exe`); macOS ships an app bundle,
+    // handled above, whose binary is still `horizon-launcher`.
+    let binary_name = if is_offline_launcher_tag(tag) {
+        if cfg!(windows) {
+            "horizon-offline.exe"
+        } else {
+            "horizon-offline"
+        }
+    } else {
+        LAUNCHER_BINARY
+    };
     let binary =
-        find_file(&unpacked, LAUNCHER_BINARY).ok_or("The download has no launcher binary.")?;
+        find_file(&unpacked, binary_name).ok_or("The download has no launcher binary.")?;
     staged(binary)
 }
 
@@ -4687,6 +4902,86 @@ mod tests {
         std::fs::write(dir.join("versions/26.3/26.3.jar"), "local").unwrap();
         assert!(super::install_has_26_3(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Seeding adds what's missing from Mojang's library host, checks sha1, and touches nothing
+    /// that exists or lives anywhere else — never the game jars.
+    #[test]
+    fn seed_fetches_only_missing_mojang_libraries() {
+        use sha1::{Digest, Sha1};
+        let body = b"native jar bytes";
+        let checksum: String = {
+            let mut hasher = Sha1::new();
+            hasher.update(body);
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let dir = std::env::temp_dir().join(format!("horizon-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("libraries/com/mojang/whole/1")).unwrap();
+        std::fs::write(dir.join("libraries/com/mojang/whole/1/whole-1.jar"), body).unwrap();
+
+        let manifest = serde_json::json!({
+            "libraries": [
+                {"name": "com.mojang:has:1", "downloads": {"artifact": {
+                    "path": "com/mojang/has/1/has-1.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/com/mojang/has/1/has-1.jar"}}},
+                {"name": "com.mojang:whole:1", "downloads": {"artifact": {
+                    "path": "com/mojang/whole/1/whole-1.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/com/mojang/whole/1/whole-1.jar"}}},
+                {"name": "com.mojang:evil:1", "downloads": {"artifact": {
+                    "path": "com/mojang/evil/1/evil-1.jar",
+                    "sha1": checksum,
+                    "url": "https://evil.example/com/mojang/evil/1/evil-1.jar"}}},
+                {"name": "io.netty:netty-transport-native-epoll:4.2.16.Final:linux-x86_64", "downloads": {"artifact": {
+                    "path": "io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar"}}}
+            ]
+        });
+        let fetched = std::sync::atomic::AtomicUsize::new(0);
+        let fetch: sources::Fetch = &move |_url: &str| {
+            fetched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(body.to_vec())
+        };
+        let logs = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| logs.lock().expect("log lock").push(line);
+        super::seed_missing_libraries(&dir, &manifest, fetch, &log);
+
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::Relaxed), 1, "only the missing jar");
+        assert_eq!(
+            std::fs::read(dir.join("libraries/com/mojang/has/1/has-1.jar")).unwrap(),
+            body
+        );
+        assert!(!dir.join("libraries/io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar").exists(), "netty natives are optional and not seeded");
+        assert!(!dir.join("libraries/com/mojang/evil/1/evil-1.jar").exists());
+        assert!(logs.lock().expect("log lock").iter().any(|l| l.starts_with("Fetched the com.mojang:has:1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest without per-library downloads (a launcher rewrite) is reported, not silent.
+    #[test]
+    fn seed_reports_a_manifest_without_downloads() {
+        let dir = std::env::temp_dir().join(format!("horizon-seed-nowrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("libraries")).unwrap();
+        let manifest = serde_json::json!({ "libraries": [{ "name": "com.mojang:rewritten:1" }] });
+        let fetched = std::sync::atomic::AtomicUsize::new(0);
+        let fetch: sources::Fetch = &move |_url: &str| {
+            fetched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Vec::new())
+        };
+        let logs = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| logs.lock().expect("log lock").push(line);
+        super::seed_missing_libraries(&dir, &manifest, fetch, &log);
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(logs
+            .lock()
+            .expect("log lock")
+            .iter()
+            .any(|l| l.contains("Could not seed libraries")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
     use std::cmp::Ordering::*;
@@ -6201,6 +6496,36 @@ pub fn {f}("
                 "launcher-v0.1.9"
             ]
         );
+    }
+
+    #[test]
+    fn offline_channel_asks_the_fork_and_ignores_upstream_tags() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let picked = launcher_releases_in_repo(
+            UPDATE_REPO,
+            &serde_json::json!([]),
+            |url| {
+                asked.borrow_mut().push(url.clone());
+                if url.contains("matching-refs") {
+                    Ok(serde_json::json!([
+                        {"ref": "refs/tags/launcher@9.9.9"},
+                        {"ref": "refs/tags/offline-v0.1.10"},
+                        {"ref": "refs/tags/offline-v0.2.0"},
+                    ]))
+                } else {
+                    Ok(serde_json::json!({"tag_name": "offline-v0.2.0", "assets": [
+                        {"name": "horizon-offline-test.tar.gz", "browser_download_url": "u", "size": 1}
+                    ]}))
+                }
+            },
+            pick_named,
+            "horizon-offline-test.tar.gz",
+            is_offline_launcher_tag,
+            &["offline-v"],
+        );
+        assert_eq!(picked.iter().map(|r| r.tag).collect::<Vec<_>>(), ["offline-v0.2.0"]);
+        assert!(asked.borrow().iter().all(|u| u.starts_with(&format!("https://api.github.com/repos/{UPDATE_REPO}"))));
+        assert!(asked.borrow().iter().any(|u| u.contains("matching-refs/tags/offline-v")));
     }
 
     #[test]
