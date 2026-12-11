@@ -2491,7 +2491,9 @@ fn seed_missing_libraries(
     fetch: sources::Fetch,
     log: &dyn Fn(String),
 ) {
-    let Ok(needed) = prepare::artifacts::needed_client_libraries(manifest) else {
+    // horizon-prepare parses JSON with its own pyjson::Value, not serde_json: convert via text.
+    let Ok(json) = prepare::pyjson::loads(&manifest.to_string()) else { return; };
+    let Ok(needed) = prepare::artifacts::needed_client_libraries(&json) else {
         // A rewritten manifest (Prism's own JSON) has no per-library path: the import normalizes it.
         return;
     };
