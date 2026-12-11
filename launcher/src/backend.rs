@@ -683,25 +683,29 @@ fn release_list() -> Result<serde_json::Value, String> {
 
 /// The releases in `list` whose tag passes `keep`, newest first, with the asset named `asset`.
 /// The asset `name` in a release, or None when it doesn't carry it.
-fn pick_named_asset(asset: Option<&str>) -> impl Fn(&serde_json::Value) -> Option<(String, u64)> {
-    move |release| {
-        let name = asset?;
-        let asset = release["assets"]
-            .as_array()?
-            .iter()
-            .find(|a| a["name"].as_str() == Some(name))?;
-        Some((
-            asset["browser_download_url"].as_str()?.to_string(),
-            asset["size"].as_u64()?,
-        ))
-    }
+/// The asset named `asset` in `release`, or None. Exact name, no format fallback.
+fn pick_named(release: &serde_json::Value, asset: &str) -> Option<(String, u64)> {
+    let found = release["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"].as_str() == Some(asset))?;
+    Some((
+        found["browser_download_url"].as_str()?.to_string(),
+        found["size"].as_u64()?,
+    ))
+}
+
+/// No asset at all: every release comes back without one (no build for this platform).
+fn pick_none(_release: &serde_json::Value, _asset: &str) -> Option<(String, u64)> {
+    None
 }
 
 /// The releases in `list` that pass `keep`, with the asset `pick` chooses (the platform's own
 /// name, exactly — no format fallback), newest first.
 fn parse_releases_picking(
     list: &serde_json::Value,
-    pick: impl Fn(&serde_json::Value) -> Option<(String, u64)>,
+    pick: fn(&serde_json::Value, &str) -> Option<(String, u64)>,
+    asset_name: &str,
     keep: fn(&str) -> bool,
 ) -> Vec<Release> {
     let mut out = Vec::new();
@@ -725,7 +729,7 @@ fn parse_releases_picking(
                 .and_then(|d| d.get(11..16))
                 .unwrap_or_default()
                 .into(),
-            asset: pick(r),
+            asset: pick(r, asset_name),
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
         });
@@ -739,7 +743,10 @@ pub(crate) fn parse_releases(
     asset: Option<&str>,
     keep: fn(&str) -> bool,
 ) -> Vec<Release> {
-    parse_releases_picking(list, pick_named_asset(asset), keep)
+    match asset {
+        Some(asset) => parse_releases_picking(list, pick_named, asset, keep),
+        None => parse_releases_picking(list, pick_none, "", keep),
+    }
 }
 
 fn is_launcher_tag(tag: &str) -> bool {
@@ -807,11 +814,12 @@ fn launcher_releases_in_repo(
     repo: &str,
     list: &serde_json::Value,
     json: impl Fn(String) -> Result<serde_json::Value, String>,
-    pick: impl Fn(&serde_json::Value) -> Option<(String, u64)>,
+    pick: fn(&serde_json::Value, &str) -> Option<(String, u64)>,
+    asset: &str,
     keep: fn(&str) -> bool,
     prefixes: &[&str],
 ) -> Vec<Release> {
-    let found = parse_releases_picking(list, &pick, keep);
+    let found = parse_releases_picking(list, pick, asset, keep);
     if found.iter().any(|r| r.asset.is_some()) {
         return found;
     }
@@ -835,7 +843,7 @@ fn launcher_releases_in_repo(
     }
     for tag in tags.into_iter().take(3) {
         if let Ok(release) = json(format!("{api}/releases/tags/{tag}")) {
-            let one = parse_releases_picking(&serde_json::json!([release]), &pick, keep);
+            let one = parse_releases_picking(&serde_json::json!([release]), pick, asset, keep);
             if one.iter().any(|r| r.asset.is_some()) {
                 return one;
             }
@@ -851,11 +859,13 @@ fn launcher_releases_in_with(
     list: &serde_json::Value,
     json: impl Fn(String) -> Result<serde_json::Value, String>,
 ) -> Vec<Release> {
+    let asset = launcher_asset().unwrap_or("unsupported");
     launcher_releases_in_repo(
         REPO,
         list,
         json,
-        pick_named_asset(launcher_asset()),
+        pick_named,
+        asset,
         is_launcher_tag,
         &[LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX],
     )
@@ -896,25 +906,13 @@ fn offline_launcher_asset() -> Option<&'static str> {
     }
 }
 
-/// The offline asset: this machine's published name, or None when the release doesn't carry it.
-/// The names follow offline-release.yml; a wrong-format fallback (an .exe where a .zip is
-/// expected) is worse than no update, so there isn't one.
-fn pick_offline_asset(release: &serde_json::Value) -> Option<(String, u64)> {
-    let name = offline_launcher_asset()?;
-    let asset = release["assets"]
-        .as_array()?
-        .iter()
-        .find(|a| a["name"].as_str() == Some(name))?;
-    Some((
-        asset["browser_download_url"].as_str()?.to_string(),
-        asset["size"].as_u64()?,
-    ))
-}
-
 /// The fork's `offline-v*` launcher releases, newest first, with this machine's offline asset.
 /// An unreachable fork offers no launcher update (never an upstream one, which could replace the
 /// offline changes); the game updates still stand.
 fn launcher_releases_offline() -> Vec<Release> {
+    let Some(asset) = offline_launcher_asset() else {
+        return Vec::new();
+    };
     let api = format!("https://api.github.com/repos/{UPDATE_REPO}");
     let Ok(list) = crate::github::json(&format!("{api}/releases?per_page=100")) else {
         return Vec::new();
@@ -923,7 +921,8 @@ fn launcher_releases_offline() -> Vec<Release> {
         UPDATE_REPO,
         &list,
         |url| crate::github::json(&url),
-        pick_offline_asset,
+        pick_named,
+        asset,
         is_offline_launcher_tag,
         &["offline-v"],
     )
@@ -6499,16 +6498,6 @@ pub fn {f}("
     #[test]
     fn offline_channel_asks_the_fork_and_ignores_upstream_tags() {
         let asked = std::cell::RefCell::new(Vec::new());
-        let pick = |release: &serde_json::Value| {
-            let asset = release["assets"]
-                .as_array()?
-                .iter()
-                .find(|a| a["name"].as_str() == Some("horizon-offline-test.tar.gz"))?;
-            Some((
-                asset["browser_download_url"].as_str()?.to_string(),
-                asset["size"].as_u64()?,
-            ))
-        };
         let picked = launcher_releases_in_repo(
             UPDATE_REPO,
             &serde_json::json!([]),
@@ -6526,7 +6515,8 @@ pub fn {f}("
                     ]}))
                 }
             },
-            pick,
+            pick_named,
+            "horizon-offline-test.tar.gz",
             is_offline_launcher_tag,
             &["offline-v"],
         );
