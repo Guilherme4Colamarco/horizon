@@ -2627,6 +2627,9 @@ fn seed_missing_libraries(
         match sources::fetch_checked(fetch, &url, &sha1) {
             Ok(body) => {
                 let write = || -> std::io::Result<()> {
+                    if let Some(dir) = target.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
                     let partial = target.with_file_name(format!(
                         "{}.partial",
                         target.file_name().unwrap_or_default().to_string_lossy()
