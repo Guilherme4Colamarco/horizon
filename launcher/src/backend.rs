@@ -2492,22 +2492,37 @@ fn seed_missing_libraries(
     log: &dyn Fn(String),
 ) {
     // horizon-prepare parses JSON with its own pyjson::Value, not serde_json: convert via text.
-    let Ok(json) = prepare::pyjson::loads(&manifest.to_string()) else { return; };
-    let Ok(needed) = prepare::artifacts::needed_client_libraries(&json) else {
-        // A rewritten manifest (Prism's own JSON) has no per-library path: the import normalizes it.
+    let Ok(json) = prepare::pyjson::loads(&manifest.to_string()) else {
+        log("Could not seed libraries: the manifest is not JSON".into());
         return;
     };
-    // Mirror what prepare skips: netty native transports are optional for the game, so seeding
-    // them would change behaviour the original prepare didn't have.
-    let needed: Vec<_> = needed
-        .into_iter()
-        .filter(|(name, _, _, _)| !prepare::artifacts::runs_without(name))
-        .collect();
+    let Ok(needed) = prepare::artifacts::needed_client_libraries(&json) else {
+        // The manifest has no per-library downloads (a launcher rewrite): nothing seedable.
+        log("Could not seed libraries: the manifest has no per-library downloads".into());
+        return;
+    };
+    if needed.is_empty() {
+        // Libraries exist but none carries a download: same silent-nothing trap, reported.
+        log("Could not seed libraries: no library in the manifest has a download".into());
+        return;
+    }
     for (name, path, sha1, url) in needed {
+        if prepare::artifacts::runs_without(name) {
+            // Mirror prepare: netty native transports are optional for the game, so seeding
+            // them would change behaviour the original prepare didn't have.
+            log(format!("Not seeded {name}: optional for the game (netty native transport)"));
+            continue;
+        }
+        if url.is_empty() {
+            log(format!("Skipped {name}: the manifest has no download url"));
+            continue;
+        }
         if !url.starts_with("https://libraries.minecraft.net/") {
+            log(format!("Skipped {name}: host not allowlisted ({url})"));
             continue;
         }
         let Some(relative) = prepare::artifacts::safe_relative(&path) else {
+            log(format!("Skipped {name}: unsafe path in the manifest"));
             continue;
         };
         let target = linked.join("libraries").join(relative);
@@ -2630,6 +2645,16 @@ pub fn preparer(
         .join("server-jars")
         .join(format!("{version}.jar"));
     if !reused {
+        let pins = read_json(&dir.join("research-lock.json"))
+            .and_then(|lock| sources::Pins::read(&lock))
+            .ok_or("The version's research-lock.json doesn't pin the Minecraft files")?;
+        if minecraft == linked {
+            // The linked manifest can be a launcher rewrite that drops each library's downloads;
+            // replace it with the pinned official one so the seed (and the prepare) agree.
+            if let Err(e) = sources::fetch_manifest(&pins, &manifest, &fetch, log) {
+                log(format!("Could not use the pinned {version} manifest: {e}"));
+            }
+        }
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
@@ -4808,6 +4833,30 @@ mod tests {
         assert!(!dir.join("libraries/io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar").exists(), "netty natives are optional and not seeded");
         assert!(!dir.join("libraries/com/mojang/evil/1/evil-1.jar").exists());
         assert!(logs.lock().expect("log lock").iter().any(|l| l.starts_with("Fetched the com.mojang:has:1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest without per-library downloads (a launcher rewrite) is reported, not silent.
+    #[test]
+    fn seed_reports_a_manifest_without_downloads() {
+        let dir = std::env::temp_dir().join(format!("horizon-seed-nowrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("libraries")).unwrap();
+        let manifest = serde_json::json!({ "libraries": [{ "name": "com.mojang:rewritten:1" }] });
+        let fetched = std::sync::atomic::AtomicUsize::new(0);
+        let fetch: sources::Fetch = &move |_url: &str| {
+            fetched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Vec::new())
+        };
+        let logs = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| logs.lock().expect("log lock").push(line);
+        super::seed_missing_libraries(&dir, &manifest, fetch, &log);
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(logs
+            .lock()
+            .expect("log lock")
+            .iter()
+            .any(|l| l.contains("Could not seed libraries")));
         let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
