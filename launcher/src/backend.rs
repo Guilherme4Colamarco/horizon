@@ -11,6 +11,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub const REPO: &str = "horizon-rust/horizon";
+/// The repo this launcher's own updates come from: Guilherme's fork, whose `offline-v*` releases
+/// are the offline packages. Upstream `launcher@` tags are never offered here, so an update can't
+/// replace the offline changes; credits, links and engine/nightly downloads still use REPO.
+pub const UPDATE_REPO: &str = "Guilherme4Colamarco/horizon";
 pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
@@ -678,9 +682,27 @@ fn release_list() -> Result<serde_json::Value, String> {
 }
 
 /// The releases in `list` whose tag passes `keep`, newest first, with the asset named `asset`.
-pub(crate) fn parse_releases(
+/// The asset `name` in a release, or None when it doesn't carry it.
+fn pick_named_asset(asset: Option<&str>) -> impl Fn(&serde_json::Value) -> Option<(String, u64)> {
+    move |release| {
+        let name = asset?;
+        let asset = release["assets"]
+            .as_array()?
+            .iter()
+            .flatten()
+            .find(|a| a["name"].as_str() == Some(name))?;
+        Some((
+            asset["browser_download_url"].as_str()?.to_string(),
+            asset["size"].as_u64()?,
+        ))
+    }
+}
+
+/// The releases in `list` that pass `keep`, with the asset `pick` chooses (the platform's own
+/// name, or any `horizon-offline*` asset when the exact offline name isn't there), newest first.
+fn parse_releases_picking(
     list: &serde_json::Value,
-    asset: Option<&str>,
+    pick: impl Fn(&serde_json::Value) -> Option<(String, u64)>,
     keep: fn(&str) -> bool,
 ) -> Vec<Release> {
     let mut out = Vec::new();
@@ -689,14 +711,6 @@ pub(crate) fn parse_releases(
         if r["draft"].as_bool().unwrap_or(false) || !keep(tag) {
             continue;
         }
-        let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-            (Some(a["name"].as_str()?) == asset).then(|| {
-                Some((
-                    a["browser_download_url"].as_str()?.to_string(),
-                    a["size"].as_u64()?,
-                ))
-            })?
-        });
         out.push(Release {
             tag: tag.into(),
             name: r["name"].as_str().unwrap_or_default().into(),
@@ -712,13 +726,21 @@ pub(crate) fn parse_releases(
                 .and_then(|d| d.get(11..16))
                 .unwrap_or_default()
                 .into(),
-            asset: found,
+            asset: pick(r),
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
         });
     }
     out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
     out
+}
+
+pub(crate) fn parse_releases(
+    list: &serde_json::Value,
+    asset: Option<&str>,
+    keep: fn(&str) -> bool,
+) -> Vec<Release> {
+    parse_releases_picking(list, pick_named_asset(asset), keep)
 }
 
 fn is_launcher_tag(tag: &str) -> bool {
@@ -778,39 +800,43 @@ fn game_releases_with(
     out
 }
 
-/// The launcher releases in `list` (the newest 100 releases). Game releases come out several times
-/// a day, so the newest launcher release can be older than all of those: then the newest
-/// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
-/// public release).
-fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
-    launcher_releases_in_with(list, |url| crate::github::json(&url))
-}
-
-fn launcher_releases_in_with(
+/// The launcher releases for `repo` in `list` (the newest 100), or, when none carries this
+/// platform's asset, the newest tags under `prefixes` looked up one by one (a draft's tag is
+/// skipped: it has no public release). The fork's offline-v* and the upstream launcher@/launcher-v
+/// share it; only the repo, asset name and tag predicate differ.
+fn launcher_releases_in_repo(
+    repo: &str,
     list: &serde_json::Value,
     json: impl Fn(String) -> Result<serde_json::Value, String>,
+    pick: impl Fn(&serde_json::Value) -> Option<(String, u64)>,
+    keep: fn(&str) -> bool,
+    prefixes: &[&str],
 ) -> Vec<Release> {
-    let found = parse_releases(list, launcher_asset(), is_launcher_tag);
+    let found = parse_releases_picking(list, pick, keep);
     if found.iter().any(|r| r.asset.is_some()) {
         return found;
     }
-    let api = format!("https://api.github.com/repos/{REPO}");
+    let api = format!("https://api.github.com/repos/{repo}");
     let mut tags = Vec::new();
-    for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
-        // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
+    for prefix in prefixes {
+        // Every `launcher@` is newer than every `launcher-v`: those only when there is none.
         if tags.is_empty() {
             if let Ok(refs) = json(format!("{api}/git/matching-refs/tags/{prefix}")) {
-                tags = newest_launcher_tags(&refs);
+                tags = refs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
+                    .filter(|t| keep(t))
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                tags.sort_by(|a, b| compare_versions(b, a));
             }
         }
     }
     for tag in tags.into_iter().take(3) {
         if let Ok(release) = json(format!("{api}/releases/tags/{tag}")) {
-            let one = parse_releases(
-                &serde_json::json!([release]),
-                launcher_asset(),
-                is_launcher_tag,
-            );
+            let one = parse_releases_picking(&serde_json::json!([release]), pick, keep);
             if one.iter().any(|r| r.asset.is_some()) {
                 return one;
             }
@@ -819,7 +845,24 @@ fn launcher_releases_in_with(
     found
 }
 
-/// The launcher tags in GitHub's matching-refs answer, newest first.
+/// The upstream channel, for the tests: same lookup, against `horizon-rust/horizon` and the
+/// upstream asset names. Production never asks it, so an update can't come from there.
+#[cfg(test)]
+fn launcher_releases_in_with(
+    list: &serde_json::Value,
+    json: impl Fn(String) -> Result<serde_json::Value, String>,
+) -> Vec<Release> {
+    launcher_releases_in_repo(
+        REPO,
+        list,
+        json,
+        pick_named_asset(launcher_asset()),
+        is_launcher_tag,
+        &[LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX],
+    )
+}
+
+#[cfg(test)]
 fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
     let mut tags: Vec<String> = refs
         .as_array()
@@ -831,6 +874,59 @@ fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
         .collect();
     tags.sort_by(|a, b| compare_versions(b, a));
     tags
+}
+
+/// An offline package tag: `offline-vX.Y.Z`, the name offline-release.yml publishes.
+fn is_offline_launcher_tag(tag: &str) -> bool {
+    tag.strip_prefix("offline-v")
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        && launcher_version(tag).is_some()
+}
+
+/// The offline package for this machine: the workflow renames the launcher assets to
+/// `horizon-offline*`, keeping the AppImage name when running from one.
+fn offline_launcher_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") if appimage_path().is_some() => Some("horizon-offline.AppImage"),
+        ("linux", "x86_64") => Some("horizon-offline-linux-x86_64.tar.gz"),
+        ("windows", "x86_64") => Some("horizon-offline-windows-x64.zip"),
+        ("windows", "aarch64") => Some("horizon-offline-windows-arm64.zip"),
+        ("macos", "aarch64") => Some("horizon-offline-macos-arm64.zip"),
+        ("macos", "x86_64") => Some("horizon-offline-macos-x64.zip"),
+        _ => None,
+    }
+}
+
+/// The offline asset: this machine's published name, or None when the release doesn't carry it.
+/// The names follow offline-release.yml; a wrong-format fallback (an .exe where a .zip is
+/// expected) is worse than no update, so there isn't one.
+fn pick_offline_asset(release: &serde_json::Value) -> Option<(String, u64)> {
+    let name = offline_launcher_asset()?;
+    let asset = release["assets"]?.as_array()?.iter().flatten().find(|a| {
+        a["name"].as_str() == Some(name)
+    })?;
+    Some((
+        asset["browser_download_url"].as_str()?.to_string(),
+        asset["size"].as_u64()?,
+    ))
+}
+
+/// The fork's `offline-v*` launcher releases, newest first, with this machine's offline asset.
+/// An unreachable fork offers no launcher update (never an upstream one, which could replace the
+/// offline changes); the game updates still stand.
+fn launcher_releases_offline() -> Vec<Release> {
+    let api = format!("https://api.github.com/repos/{UPDATE_REPO}");
+    let Ok(list) = crate::github::json(&format!("{api}/releases?per_page=100")) else {
+        return Vec::new();
+    };
+    launcher_releases_in_repo(
+        UPDATE_REPO,
+        &list,
+        |url| crate::github::json(url),
+        pick_offline_asset,
+        is_offline_launcher_tag,
+        &["offline-v"],
+    )
 }
 
 /// The newest Horizon release that has a build for this platform.
@@ -3483,13 +3579,15 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
         .cloned()
 }
 
-/// Load the game's release list and both update kinds from the same GitHub response.
-/// Publish the game releases before any fallback lookups for older launcher tags, so those
-/// lookups cannot hold up the release pages or opening animation. A list error reaches both.
+/// Load the game's release list from upstream and the launcher's from the fork's `offline-v*`
+/// releases. The launcher channel never points at upstream `launcher@`, so an update can't
+/// replace the offline changes; an unreachable fork only means "no launcher update". Games are
+/// published before the fork lookup, so it can't hold up the release pages or the opening
+/// animation. A game-list error reaches both.
 pub fn releases_and_updates(
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    releases_and_updates_with(release_list, installed, |_list| launcher_releases_offline(), on_releases)
 }
 
 fn releases_and_updates_with(
@@ -3534,7 +3632,8 @@ fn architecture_update(releases: &[Release], installed: &[String]) -> Option<Rel
     needs_game_architecture_install(&tag, release).then(|| release.clone())
 }
 
-/// A fresh release-list request for both kinds of update (plus older-launcher fallback if needed).
+/// A fresh release-list request for the game updates and the launcher's fork `offline-v*`
+/// (plus older-tag fallback if needed).
 pub fn check_updates() -> Result<Updates, String> {
     releases_and_updates(|_| {})
 }
@@ -4090,7 +4189,19 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
     {
         return Ok(None);
     }
-    let sha256 = signed_digest(&release.tag, launcher_asset().unwrap_or_default())?;
+    let sha256 = if is_offline_launcher_tag(&release.tag) {
+        // The fork's offline packages are signed in the fork, not upstream.
+        let asset = url.rsplit('/').next().unwrap_or_default();
+        crate::signed::digest_in(
+            UPDATE_REPO,
+            &release.tag,
+            asset,
+            &horizon_release_sign::trusted_keys(),
+            fetch_small,
+        )?
+    } else {
+        signed_digest(&release.tag, launcher_asset().unwrap_or_default())?
+    };
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     let stage = new_stage_folder(&work)?;
@@ -4139,8 +4250,19 @@ fn fill_stage(
             return staged(new);
         }
     }
+    // Offline packages ship `horizon-offline` (Windows: `.exe`); macOS ships an app bundle,
+    // handled above, whose binary is still `horizon-launcher`.
+    let binary_name = if is_offline_launcher_tag(tag) {
+        if cfg!(windows) {
+            "horizon-offline.exe"
+        } else {
+            "horizon-offline"
+        }
+    } else {
+        LAUNCHER_BINARY
+    };
     let binary =
-        find_file(&unpacked, LAUNCHER_BINARY).ok_or("The download has no launcher binary.")?;
+        find_file(&unpacked, binary_name).ok_or("The download has no launcher binary.")?;
     staged(binary)
 }
 
@@ -6372,6 +6494,43 @@ pub fn {f}("
                 "launcher-v0.1.9"
             ]
         );
+    }
+
+    #[test]
+    fn offline_channel_asks_the_fork_and_ignores_upstream_tags() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let pick = |release: &serde_json::Value| {
+            let asset = release["assets"]?.as_array()?.iter().flatten()
+                .find(|a| a["name"].as_str() == Some("horizon-offline-test.tar.gz"))?;
+            Some((
+                asset["browser_download_url"].as_str()?.to_string(),
+                asset["size"].as_u64()?,
+            ))
+        };
+        let picked = launcher_releases_in_repo(
+            UPDATE_REPO,
+            &serde_json::json!([]),
+            |url| {
+                asked.borrow_mut().push(url.clone());
+                if url.contains("matching-refs") {
+                    Ok(serde_json::json!([
+                        {"ref": "refs/tags/launcher@9.9.9"},
+                        {"ref": "refs/tags/offline-v0.1.10"},
+                        {"ref": "refs/tags/offline-v0.2.0"},
+                    ]))
+                } else {
+                    Ok(serde_json::json!({"tag_name": "offline-v0.2.0", "assets": [
+                        {"name": "horizon-offline-test.tar.gz", "browser_download_url": "u", "size": 1}
+                    ]}))
+                }
+            },
+            pick,
+            is_offline_launcher_tag,
+            &["offline-v"],
+        );
+        assert_eq!(picked.iter().map(|r| r.tag).collect::<Vec<_>>(), ["offline-v0.2.0"]);
+        assert!(asked.borrow().iter().all(|u| u.starts_with(&format!("https://api.github.com/repos/{UPDATE_REPO}"))));
+        assert!(asked.borrow().iter().any(|u| u.contains("matching-refs/tags/offline-v")));
     }
 
     #[test]
