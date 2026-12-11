@@ -2497,6 +2497,12 @@ fn seed_missing_libraries(
         // A rewritten manifest (Prism's own JSON) has no per-library path: the import normalizes it.
         return;
     };
+    // Mirror what prepare skips: netty native transports are optional for the game, so seeding
+    // them would change behaviour the original prepare didn't have.
+    let needed: Vec<_> = needed
+        .into_iter()
+        .filter(|(name, _, _, _)| !prepare::artifacts::runs_without(name))
+        .collect();
     for (name, path, sha1, url) in needed {
         if !url.starts_with("https://libraries.minecraft.net/") {
             continue;
@@ -4778,7 +4784,11 @@ mod tests {
                 {"name": "com.mojang:evil:1", "downloads": {"artifact": {
                     "path": "com/mojang/evil/1/evil-1.jar",
                     "sha1": checksum,
-                    "url": "https://evil.example/com/mojang/evil/1/evil-1.jar"}}}
+                    "url": "https://evil.example/com/mojang/evil/1/evil-1.jar"}}},
+                {"name": "io.netty:netty-transport-native-epoll:4.2.16.Final:linux-x86_64", "downloads": {"artifact": {
+                    "path": "io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar",
+                    "sha1": checksum,
+                    "url": "https://libraries.minecraft.net/io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar"}}}
             ]
         });
         let fetched = std::sync::atomic::AtomicUsize::new(0);
@@ -4795,6 +4805,7 @@ mod tests {
             std::fs::read(dir.join("libraries/com/mojang/has/1/has-1.jar")).unwrap(),
             body
         );
+        assert!(!dir.join("libraries/io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux-x86_64.jar").exists(), "netty natives are optional and not seeded");
         assert!(!dir.join("libraries/com/mojang/evil/1/evil-1.jar").exists());
         assert!(logs.lock().expect("log lock").iter().any(|l| l.starts_with("Fetched the com.mojang:has:1")));
         let _ = std::fs::remove_dir_all(&dir);

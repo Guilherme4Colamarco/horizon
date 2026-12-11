@@ -959,7 +959,7 @@ pub fn needed_client_libraries(
 /// the epoll ones on Linux): the game uses one when it loads and Netty NIO otherwise
 /// (`EventLoopGroupHolder.remote` asks `KQueue.isAvailable()`, then `Epoll.isAvailable()`), and
 /// Prism Launcher never downloads them (#1487). Preparing imports one when the launcher has it.
-fn runs_without(name: &str) -> bool {
+pub fn runs_without(name: &str) -> bool {
     let mut parts = name.split(':');
     parts.next() == Some("io.netty")
         && parts
