@@ -41,7 +41,7 @@ pub fn digest_in(
         return Ok(hex.to_owned());
     }
     let sums = fetch(&asset_url_in(repo, tag, SUMS))?;
-    let signature = fetch(&asset_url_in(repo, tag, SIGNATURE))
+    let signature = fetch(&asset_url_in(repo, tag, SIGNATURE))?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     horizon_release_sign::signed_digest(tag, asset, sums.as_deref(), signature.as_deref(), keys)
 }
