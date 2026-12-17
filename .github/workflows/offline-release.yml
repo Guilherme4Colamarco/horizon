@@ -20,10 +20,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HORIZON_OFFLINE_BUILD: '1'
   HORIZON_LAUNCHER_VERSION: ${{ inputs.version }}
   HORIZON_LAUNCHER_TAG: offline-v${{ inputs.version }}
-  HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
   HORIZON_TELEMETRY_URL: 'off'
 
 jobs:
@@ -134,12 +132,19 @@ jobs:
     needs: build
     if: inputs.publish
     runs-on: ubuntu-latest
+    # RELEASE_SIGNING_KEY lives here (tools/ci/new_release_key.sh): sign_release.sh signs
+    # SHA256SUMS as SHA256SUMS.sig, the way launchers verify offline-v* updates (docs/release-flow.md).
+    environment: release
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci/sign_release.sh
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: offline-*
@@ -149,11 +154,11 @@ jobs:
         run: |
           cd dist
           rm -f horizon-offline
-          sha256sum * > SHA256SUMS
+          bash ../tools/ci/sign_release.sh "offline-v$VERSION" ./*
           cat > /tmp/offline-release-notes.md <<'NOTES'
           Horizon Offline uses your own local Minecraft Java 26.3 installation without requiring a second Microsoft login. Game files are not included.
 
-          Launcher self-update is disabled in these builds so the upstream launcher cannot replace the offline changes. The engine still comes from upstream Horizon releases.
+          The launcher updates itself only from this repository's offline-v* releases, never from upstream. The engine still comes from upstream Horizon releases.
 
           macOS bundles are ad-hoc signed, not Developer ID notarized. Linux packages require the distribution's graphics drivers. See the README for platform validation status.
           NOTES
