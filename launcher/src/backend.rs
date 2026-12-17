@@ -3774,11 +3774,12 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
     }
 }
 
-/// Offline distributions stay on the fork; development builds and the runtime opt-out
-/// also never replace themselves. Engine downloads still use REPO.
+/// Offline distributions may replace themselves: the launcher channel is the fork's `offline-v*`
+/// releases only (never an upstream one, which could not keep the offline changes), so an update
+/// cannot lose them. Development builds and the runtime opt-out never replace themselves. Engine
+/// downloads still use REPO.
 pub fn self_update_allowed() -> bool {
-    option_env!("HORIZON_OFFLINE_BUILD").is_none()
-        && !cfg!(debug_assertions)
+    !cfg!(debug_assertions)
         && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
 }
 
