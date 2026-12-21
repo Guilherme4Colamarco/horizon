@@ -18,8 +18,8 @@ Homepage: https://github.com/Guilherme4Colamarco/horizon
 Section: games
 Priority: optional
 Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libfontconfig1, libfreetype6, libasound2, libdbus-1-3, libvulkan1, libudev1, zlib1g
-Description: Horizon launcher with support for a local Minecraft installation
- Uses the player's own Minecraft Java 26.3 files without requiring a second login.
+Description: Horizon launcher, packaged by Horizon Offline
+ Signs in with a Microsoft account that owns Minecraft: Java Edition, like upstream Horizon.
 CONTROL
 dpkg-deb --root-owner-group --build "$work" "$out/horizon-offline-${version}-amd64.deb"
 dpkg-deb --info "$out/horizon-offline-${version}-amd64.deb"

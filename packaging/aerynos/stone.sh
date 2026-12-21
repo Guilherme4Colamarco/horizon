@@ -27,7 +27,7 @@ cat > "$root/usr/share/applications/horizon-offline.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Horizon Offline
-Comment=Play Horizon using your local Minecraft installation
+Comment=Play Minecraft: Java Edition 26.3 with Horizon
 Exec=horizon-offline
 Icon=horizon-offline
 Categories=Game;

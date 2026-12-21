@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (StonePayloadMetaTag::Summary, "Horizon Offline launcher"),
         (
             StonePayloadMetaTag::Description,
-            "Horizon launcher using a local Minecraft 26.3 installation; no game assets included.",
+            "Horizon launcher, packaged by Horizon Offline; no game assets included.",
         ),
         (
             StonePayloadMetaTag::Homepage,
