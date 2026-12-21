@@ -13,6 +13,6 @@ install -Dm644 "$here/../../LICENSE" "$work/usr/share/licenses/horizon-offline/L
 install -Dm644 "$here/../../THIRD_PARTY_NOTICES.md" "$work/usr/share/licenses/horizon-offline/THIRD_PARTY_NOTICES.md"
 install -Dm644 "$here/horizon-offline.desktop" "$work/usr/share/applications/horizon-offline.desktop"
 cd "$out"
-xbps-create -A x86_64 -n "horizon-offline-${version}_1" -s 'Horizon launcher using a local Minecraft installation' -l LGPL-3.0-or-later -H https://github.com/Guilherme4Colamarco/horizon -D 'glibc libgcc libstdc++ libX11 libxcb libxkbcommon libxkbcommon-x11 wayland fontconfig freetype alsa-lib dbus-libs Vulkan-Loader eudev-libudev zlib' "$work"
+xbps-create -A x86_64 -n "horizon-offline-${version}_1" -s 'Horizon launcher, packaged by Horizon Offline' -l LGPL-3.0-or-later -H https://github.com/Guilherme4Colamarco/horizon -D 'glibc libgcc libstdc++ libX11 libxcb libxkbcommon libxkbcommon-x11 wayland fontconfig freetype alsa-lib dbus-libs Vulkan-Loader eudev-libudev zlib' "$work"
 xbps-rindex -a "horizon-offline-${version}_1.x86_64.xbps"
 xbps-query -R --repository="$out" -p pkgver horizon-offline

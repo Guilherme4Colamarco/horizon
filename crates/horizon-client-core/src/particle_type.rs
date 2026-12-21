@@ -152,6 +152,7 @@ particle_types! {
     PauseMobGrowth = "pause_mob_growth",
     ResetMobGrowth = "reset_mob_growth",
     BlockMarker = "block_marker",
+    ElderGuardian = "elder_guardian",
 }
 impl ParticleType {
     /// `ParticleType.getOverrideLimiter` (`ParticleTypes.register(name, true)`):
@@ -160,6 +161,7 @@ impl ParticleType {
         matches!(
             self,
             Self::BlockMarker
+                | Self::ElderGuardian
                 | Self::Geyser
                 | Self::GeyserBase
                 | Self::GeyserPoof
@@ -222,5 +224,20 @@ impl ParticleType {
             | Self::VaultConnection => true,
             _ => false,
         }
+    }
+}
+
+/// A particle type as its registry name.
+impl From<&ParticleType> for String {
+    fn from(particle: &ParticleType) -> Self {
+        particle.name().to_owned()
+    }
+}
+
+/// The particle type of a registry name; an unknown name is refused as itself.
+impl TryFrom<String> for ParticleType {
+    type Error = String;
+    fn try_from(name: String) -> Result<Self, String> {
+        Self::from_name(&name).ok_or(name)
     }
 }

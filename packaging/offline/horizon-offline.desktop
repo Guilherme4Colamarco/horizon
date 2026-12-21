@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Horizon Offline
-Comment=Play Horizon using a local Minecraft installation
+Comment=Play Minecraft: Java Edition 26.3 with Horizon
 Exec=horizon-offline
 Terminal=false
 Categories=Game;
