@@ -8,7 +8,8 @@ use super::hdr::Masks;
 
 /// hdr_stats.wgsl after the look whose brightness it measures (hdr_look.wgsl).
 pub(super) fn shader() -> String {
-    include_str!("../hdr_look.wgsl").to_owned() + include_str!("../hdr_stats.wgsl")
+    include_str!("../../../horizon-shader-api/packs/horizon_hdr/hdr_look.wgsl").to_owned()
+        + include_str!("../hdr_stats.wgsl")
 }
 
 pub struct EmissionStats {
@@ -34,6 +35,7 @@ impl EmissionStats {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

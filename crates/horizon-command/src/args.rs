@@ -1,11 +1,17 @@
 //! Argument types (Brigadier's and Minecraft's `ArgumentType`s): parsing with
 //! the vanilla error messages and completion suggestions.
 use super::{CmdResult, CommandError, Context, Reader, SuggestionsBuilder};
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
+use std::{fmt, sync::Arc};
 
 pub use horizon_client_core::registries::{
     CustomCompletionAction, Registries, RegistryIds, modify_custom_completions,
 };
+pub use horizon_core::game_mode::GameMode;
+
+#[path = "custom_arg.rs"]
+mod custom_arg;
+pub use custom_arg::{CustomArgument, CustomArgumentKind, CustomSuggestion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
@@ -38,6 +44,10 @@ pub enum ArgType {
         min: i32,
         max: i32,
     },
+    Long {
+        min: i64,
+        max: i64,
+    },
     Float {
         min: f32,
         max: f32,
@@ -66,6 +76,11 @@ pub enum ArgType {
     Resource(Resource),
     /// A plain identifier; suggestions come from the named list.
     Id(&'static str),
+    /// Vanilla's free identifier (`minecraft:resource_location`): a `namespace:path` of
+    /// identifier characters, canonical with the `minecraft` namespace when it is left out, with
+    /// no registry to check and no list of its own to suggest: the node asks the server, which
+    /// answers from the mods' own suggestions.
+    Identifier,
     /// ResourceArgument over a registry (the element must exist).
     Res(&'static str),
     /// ResourceKeyArgument (checked when the command runs).
@@ -121,7 +136,9 @@ pub enum ArgType {
     /// NbtTagArgument: any SNBT value (kept as text).
     NbtTag,
     /// Vec2Argument: `x z` with `~` relative parts.
-    Vec2,
+    Vec2 {
+        center: bool,
+    },
     /// ColumnPosArgument: block `x z`.
     ColumnPos,
     /// ParticleArgument: a particle id and its options (kept as text).
@@ -140,8 +157,12 @@ pub enum ArgType {
     SlotSource,
     /// ResourceOrIdArgument over a registry: an id or an inline SNBT value.
     ResourceOrId(&'static str),
+    /// A received loot table argument: the server owns the registry and codec lookup.
+    ServerLootTable,
     /// ResourceSelectorArgument: a `*`/`?` pattern over a registry's ids.
     ResourceSelector(&'static str),
+    /// A registered argument type: the mod's parser and suggestions.
+    Custom(CustomArgument),
 }
 
 /// Apache Commons IO's case-sensitive wildcard match of `*` and `?` patterns.
@@ -346,8 +367,10 @@ pub struct Selector {
     pub player_name: Option<String>,
     /// The entity UUID when the argument was one.
     pub uuid: Option<u128>,
-    /// 'p', 'a', 'r', 's', 'e', 'n'.
+    /// 'p', 'a', 'r', 's', 'e', 'n'; 'e' for a mod's token.
     pub kind: char,
+    /// The mod's selector token (`allies` for `@allies`), whose type filters the candidates.
+    pub token: Option<String>,
     pub limit: usize,
     pub sort: Sort,
     pub include_entities: bool,
@@ -416,36 +439,11 @@ pub struct ItemInput {
     pub any: bool,
     pub components: Option<String>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GameMode {
-    Survival,
-    Creative,
-    Adventure,
-    Spectator,
-}
-impl GameMode {
-    pub const ALL: [GameMode; 4] = [
-        GameMode::Survival,
-        GameMode::Creative,
-        GameMode::Adventure,
-        GameMode::Spectator,
-    ];
-    pub fn name(self) -> &'static str {
-        match self {
-            GameMode::Survival => "survival",
-            GameMode::Creative => "creative",
-            GameMode::Adventure => "adventure",
-            GameMode::Spectator => "spectator",
-        }
-    }
-    pub fn from_name(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.name() == s)
-    }
-}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg {
     Bool(bool),
     Int(i32),
+    Long(i64),
     Float(f32),
     Double(f64),
     Str(String),
@@ -461,6 +459,16 @@ pub enum Arg {
     ScoreHolder(ScoreHolderArg),
     IntRange(IntRange),
     DoubleRange(DoubleRange),
+    /// A custom argument: the id of its registered type and its canonical value.
+    Custom {
+        kind: Arc<str>,
+        value: String,
+    },
+}
+
+#[inline]
+fn is_id_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
 }
 
 pub fn is_id_char(c: char) -> bool {
@@ -473,11 +481,17 @@ pub fn read_id(reader: &mut Reader) -> CmdResult<String> {
 }
 /// Identifier.read.
 pub fn read_identifier(reader: &mut Reader) -> CmdResult<String> {
+    let bytes = reader.string.as_bytes();
     let start = reader.cursor;
-    while reader.can_read() && is_id_char(reader.peek()) {
-        reader.skip();
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        if !is_id_byte(b) {
+            break;
+        }
+        end += 1;
     }
-    let raw = &reader.string[start..reader.cursor];
+    reader.cursor = end;
+    let raw = &reader.string[start..end];
     match parse_identifier(raw) {
         Some(id) => Ok(id),
         None => {
@@ -488,10 +502,14 @@ pub fn read_identifier(reader: &mut Reader) -> CmdResult<String> {
 }
 pub use horizon_client_core::identifier::parse_identifier;
 pub fn normalize(id: &str) -> String {
+    normalized(id).into_owned()
+}
+/// `normalize` that borrows an id which already has its namespace.
+pub fn normalized(id: &str) -> std::borrow::Cow<'_, str> {
     match id.split_once(':') {
-        Some(("", path)) => format!("minecraft:{path}"),
-        Some(_) => id.to_owned(),
-        None => format!("minecraft:{id}"),
+        Some(("", path)) => format!("minecraft:{path}").into(),
+        Some(_) => id.into(),
+        None => format!("minecraft:{id}").into(),
     }
 }
 /// SharedSuggestionProvider.matchesSubStr: `input` is a prefix of
@@ -566,18 +584,19 @@ fn read_bounds<T: Copy>(
     }
     let start = reader.cursor;
     let number = |reader: &mut Reader| -> CmdResult<Option<T>> {
+        let bytes = reader.string.as_bytes();
         let s = reader.cursor;
-        while reader.can_read() {
-            let c = reader.peek();
-            let allowed = c.is_ascii_digit()
-                || c == '-'
-                || (c == '.' && !(reader.can_read_n(2) && reader.peek_at(1) == '.'));
+        let mut end = s;
+        while let Some(&b) = bytes.get(end) {
+            let allowed =
+                b.is_ascii_digit() || b == b'-' || (b == b'.' && bytes.get(end + 1) != Some(&b'.'));
             if !allowed {
                 break;
             }
-            reader.skip();
+            end += 1;
         }
-        let text = &reader.string[s..reader.cursor];
+        reader.cursor = end;
+        let text = &reader.string[s..end];
         if text.is_empty() {
             return Ok(None);
         }
@@ -588,9 +607,13 @@ fn read_bounds<T: Copy>(
     };
     let result = (|| {
         let min = number(reader)?;
-        let max = if reader.can_read_n(2) && reader.peek() == '.' && reader.peek_at(1) == '.' {
-            reader.skip();
-            reader.skip();
+        let max = if reader
+            .string
+            .as_bytes()
+            .get(reader.cursor..reader.cursor + 2)
+            == Some(b"..")
+        {
+            reader.cursor += 2;
             number(reader)?
         } else {
             min
@@ -632,16 +655,34 @@ pub fn read_double_bounds(reader: &mut Reader) -> CmdResult<DoubleRange> {
 }
 /// MinMaxBounds.FloatDegrees.fromReader (no swap check).
 pub fn read_float_bounds(reader: &mut Reader) -> CmdResult<(Option<f32>, Option<f32>)> {
-    read_bounds(
-        reader,
-        |s| java_parse_double(s).map(|v| v as f32),
-        "parsing.float.invalid",
-    )
+    read_bounds(reader, parse_float_bound, "parsing.float.invalid")
+}
+/// Java float parsing (`Float.parseFloat`) in a single IEEE-754 rounding over the
+/// characters `read_bounds` admits (`[0-9.-]`).
+fn parse_float_bound(s: &str) -> Option<f32> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let mut chars = body.chars().peekable();
+    let mut digits = 0;
+    while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
+        digits += 1;
+    }
+    if chars.peek() == Some(&'.') {
+        chars.next();
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            digits += 1;
+        }
+    }
+    if digits == 0 || chars.next().is_some() {
+        return None;
+    }
+    s.parse::<f32>().ok()
 }
 /// Java integer parsing over number characters.
 pub fn java_parse_int(s: &str) -> Option<i32> {
     let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse().ok()
@@ -663,43 +704,43 @@ pub fn java_parse_double(s: &str) -> Option<f64> {
             f64::INFINITY
         }));
     }
-    let mut chars = body.chars().peekable();
-    let mut digits = 0;
-    while chars.peek().is_some_and(char::is_ascii_digit) {
-        chars.next();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
         digits += 1;
     }
-    if chars.peek() == Some(&'.') {
-        chars.next();
-        while chars.peek().is_some_and(char::is_ascii_digit) {
-            chars.next();
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
             digits += 1;
         }
     }
     if digits == 0 {
         return None;
     }
-    if matches!(chars.peek(), Some('e' | 'E')) {
-        chars.next();
-        if matches!(chars.peek(), Some('+' | '-')) {
-            chars.next();
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
         }
-        let mut exp = 0;
-        while chars.peek().is_some_and(char::is_ascii_digit) {
-            chars.next();
+        let mut exp = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
             exp += 1;
         }
         if exp == 0 {
             return None;
         }
     }
-    if chars.next().is_some() {
+    if i < bytes.len() {
         return None;
     }
-    let clean: String = t
+    let clean = t
         .trim_end_matches(['d', 'D', 'f', 'F'])
-        .trim_start_matches('+')
-        .to_owned();
+        .trim_start_matches('+');
     clean.parse::<f64>().ok()
 }
 fn parse_coord_int(reader: &mut Reader) -> CmdResult<Coord> {
@@ -995,10 +1036,16 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
     }
 }
 /// The particle type's codec over the options (`RecordCodecBuilder` decodes
-/// the fields last to first, and every field's error joins with `; `).
-fn particle_options(id: &str, t: &horizon_world::nbt::Tag, reg: &Registries) -> Result<(), String> {
+/// the fields last to first, and every field's error joins with `; `). The
+/// command execution re-checks with it so a value the codec refuses never
+/// reports success from a caller that bypassed argument parsing.
+pub fn particle_options(
+    id: &str,
+    t: &horizon_core::nbt::Tag,
+    reg: &Registries,
+) -> Result<(), String> {
     use super::codec::{get, no_key, not_map};
-    let horizon_world::nbt::Tag::Compound(map) = t else {
+    let horizon_core::nbt::Tag::Compound(map) = t else {
         return Err(not_map(t));
     };
     let checks = particle_value_checks(id);
@@ -1033,27 +1080,197 @@ fn particle_value_checks(id: &str) -> &'static [(&'static str, OptionCheck)] {
         "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
             &[BLOCK_STATE]
         }
+        "geyser" | "geyser_plume" => &[("water_blocks", positive_int_option)],
+        "geyser_base" | "geyser_poof" => &[
+            ("water_blocks", positive_int_option),
+            ("burst_impulse_base", float_value_option),
+        ],
         "dust" => &[("color", rgb_color_option), SCALE],
         "dust_color_transition" => &[
             ("from_color", rgb_color_option),
             ("to_color", rgb_color_option),
             SCALE,
         ],
+        "entity_effect" | "tinted_leaves" | "flash" => &[("color", argb_color_option)],
+        "sculk_charge" => &[("roll", float_value_option)],
         "item" => &[ITEM],
+        "vibration" => &[
+            ("destination", vibration_destination_option),
+            ("arrival_in_ticks", int_value_option),
+        ],
+        "trail" => &[
+            ("target", vec3_option),
+            ("color", rgb_color_option),
+            ("duration", positive_int_option),
+        ],
+        "shriek" => &[("delay", int_value_option)],
         _ => &[],
     }
 }
-/// `BlockParticleOption.CODEC`: `BlockState.CODEC`, or a block id.
-fn block_state_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
-    use super::codec::{either, no_key, not_map};
-    if matches!(t, Tag::String(_)) {
-        return Ok(());
-    }
-    let first = match t {
-        Tag::Compound(_) => either("Not a string".into(), no_key("id", t)),
-        _ => not_map(t),
+/// `BlockParticleOption.CODEC` (`BLOCK_STATE_CODEC`):
+/// `BlockState.CODEC.withAlternative(block byName)`, where `BlockState.CODEC`
+/// is `either(block byName, FULL_CODEC)` (`{id, properties?}`). A string is a
+/// block id (the execution also reads `id[props]` text, so its id part is
+/// what is checked here).
+fn block_state_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    use super::codec::{as_string, either, get, no_key, not_map};
+    // The block registry key codec's error for a value that is no known block.
+    // An unloaded block registry (a bare parse tree) cannot refuse it, as
+    // `codec::dispatch` reads an empty registry the same way.
+    let block_error = |raw: &str| -> Option<String> {
+        let Some(id) = parse_identifier(raw) else {
+            return Some(format!("Not a valid resource location: {raw}"));
+        };
+        let known = reg.ids("minecraft:block");
+        if known.is_empty() || known.contains(&id) {
+            None
+        } else {
+            Some(format!(
+                "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
+            ))
+        }
     };
-    Err(either(first, "Not a string".into()))
+    match t {
+        Tag::String(raw) => {
+            let raw = raw.to_string_lossy();
+            let base = raw.split('[').next().unwrap_or(&raw);
+            match block_error(base) {
+                None => Ok(()),
+                Some(error) => {
+                    let first = either(error.clone(), not_map(t));
+                    Err(either(first, error))
+                }
+            }
+        }
+        Tag::Compound(map) => {
+            let full_error = match get(map, "id") {
+                None => no_key("id", t),
+                Some(id) => match as_string(id) {
+                    None => "Not a string".into(),
+                    Some(raw) => match block_error(&raw) {
+                        None => return Ok(()),
+                        Some(error) => error,
+                    },
+                },
+            };
+            let first = either("Not a string".into(), full_error);
+            Err(either(first, "Not a string".into()))
+        }
+        _ => {
+            let first = either("Not a string".into(), not_map(t));
+            Err(either(first, "Not a string".into()))
+        }
+    }
+}
+/// `Codec.INT` over an option field.
+fn int_value_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    if int_option(t).is_some() {
+        Ok(())
+    } else {
+        Err("Not a number".into())
+    }
+}
+/// `Codec.FLOAT` over an option field.
+fn float_value_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    if float_option(t).is_some() {
+        Ok(())
+    } else {
+        Err("Not a number".into())
+    }
+}
+/// `ExtraCodecs.POSITIVE_INT` (`intRange(1, 2147483647)`).
+fn positive_int_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    match int_option(t) {
+        None => Err("Not a number".into()),
+        Some(n) if (1..=i32::MAX).contains(&n) => Ok(()),
+        Some(n) => Err(format!("Value must be within range [1;2147483647]: {n}")),
+    }
+}
+/// `Vec3.CODEC` (`Codec.DOUBLE.list_of()` fixed to three elements). The NBT
+/// ops read a byte/int/long array as a list of its numbers, as they do a list.
+fn vec3_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    use super::codec::{is_number, not_list};
+    let array_len = match t {
+        Tag::ByteArray(values) => Some(values.len()),
+        Tag::IntArray(values) => Some(values.len()),
+        Tag::LongArray(values) => Some(values.len()),
+        _ => None,
+    };
+    if let Some(len) = array_len {
+        return if len == 3 {
+            Ok(())
+        } else {
+            Err("Input is not a list of 3 elements".into())
+        };
+    }
+    let Tag::List(items) = t else {
+        return Err(not_list(t));
+    };
+    let bad = items.iter().filter(|i| !is_number(i)).count();
+    let parsed = items.len() - bad;
+    let mut message: Vec<String> = std::iter::repeat_n("Not a number".to_owned(), bad).collect();
+    if parsed != 3 {
+        message.push("Input is not a list of 3 elements".into());
+    }
+    if message.is_empty() {
+        Ok(())
+    } else {
+        Err(message.join("; "))
+    }
+}
+/// `VibrationParticleOption.SAFE_POSITION_SOURCE_CODEC`: `PositionSource.CODEC`
+/// validated to block sources only (`Entity position sources are not allowed`).
+fn vibration_destination_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    use super::codec::{as_string, get, no_key, not_map};
+    let Tag::Compound(map) = t else {
+        return Err(not_map(t));
+    };
+    let Some(kind_tag) = get(map, "type") else {
+        return Err(no_key("type", t));
+    };
+    let Some(kind) = as_string(kind_tag) else {
+        return Err("Not a string".into());
+    };
+    // The dispatch reads the type as a registry key (`byNameCodec`).
+    let canonical = parse_identifier(&kind);
+    let short = canonical
+        .as_deref()
+        .map(|id| id.trim_start_matches("minecraft:"))
+        .unwrap_or("");
+    match short {
+        // `EntityPositionSource.CODEC` decodes first (`source_entity`
+        // required, `y_offset` an optional float) and the safe codec's
+        // validate refuses the decoded source after it.
+        "entity" => {
+            use super::codec::is_number;
+            let mut errors: Vec<String> = Vec::new();
+            if let Some(y_offset) = get(map, "y_offset")
+                && !is_number(y_offset)
+            {
+                errors.push("Not a number".into());
+            }
+            if get(map, "source_entity").is_none() {
+                errors.push(no_key("source_entity", t));
+            }
+            if errors.is_empty() {
+                Err("Entity position sources are not allowed".into())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        "block" => {
+            let Some(pos) = get(map, "pos") else {
+                return Err(no_key("pos", t));
+            };
+            vec3_option(pos, reg)
+        }
+        _ => match canonical {
+            Some(id) => Err(format!(
+                "Unknown registry key in ResourceKey[minecraft:root / minecraft:position_source_type]: {id}"
+            )),
+            None => Err(format!("Not a valid resource location: {kind}")),
+        },
+    }
 }
 /// `Codec.FLOAT`'s value for an option (`getNumberValue().floatValue()`).
 fn float_option(t: &Tag) -> Option<f32> {
@@ -1089,12 +1306,19 @@ fn scale_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
     } else {
         Err(format!(
             "Value must be within range [0.01;4.0]: {}",
-            horizon_client_core::snbt::java_float(v)
+            horizon_core::java_number::float_to_string(v)
         ))
     }
 }
 /// `ExtraCodecs.RGB_COLOR_CODEC`: an int, or `VECTOR3F` (three floats).
-fn rgb_color_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+fn rgb_color_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    color_option(t, reg, 3)
+}
+/// `ExtraCodecs.ARGB_COLOR_CODEC`: an int, or `VECTOR4F` (four floats).
+fn argb_color_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    color_option(t, reg, 4)
+}
+fn color_option(t: &Tag, _reg: &Registries, floats: usize) -> Result<(), String> {
     use super::codec::{either, is_number, not_list};
     if is_number(t) {
         return Ok(());
@@ -1103,16 +1327,16 @@ fn rgb_color_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
         return Err(either("Not a number".into(), not_list(t)));
     };
     // Codec.FLOAT.listOf(): the elements that parse, and one error for each
-    // that does not; then Util.fixedSize(list, 3).
+    // that does not; then Util.fixedSize(list, floats).
     let bad = items.iter().filter(|i| !is_number(i)).count();
     let parsed = items.len() - bad;
     let mut message: Vec<String> = std::iter::repeat_n("Not a number".to_owned(), bad).collect();
-    if parsed != 3 {
-        message.push("Input is not a list of 3 elements".into());
+    if parsed != floats {
+        message.push(format!("Input is not a list of {floats} elements"));
         let message = message.join("; ");
-        // fixedSize keeps the first three floats when it has them: that error
-        // carries a value, so the alternative reports it alone.
-        return Err(if parsed > 3 {
+        // fixedSize keeps the first `floats` floats when it has them: that
+        // error carries a value, so the alternative reports it alone.
+        return Err(if parsed > floats {
             message
         } else {
             either("Not a number".into(), message)
@@ -1190,6 +1414,33 @@ fn time_unit(unit: &str) -> Option<i32> {
     }
 }
 
+fn check_bounds<T: PartialOrd + fmt::Display>(
+    value: T,
+    min: T,
+    max: T,
+    kind: &str,
+    start: usize,
+    reader: &mut Reader,
+) -> CmdResult<T> {
+    if value < min {
+        reader.cursor = start;
+        return Err(CommandError::tr_at(
+            &format!("argument.{kind}.low"),
+            &[&min, &value],
+            reader,
+        ));
+    }
+    if value > max {
+        reader.cursor = start;
+        return Err(CommandError::tr_at(
+            &format!("argument.{kind}.big"),
+            &[&max, &value],
+            reader,
+        ));
+    }
+    Ok(value)
+}
+
 impl ArgType {
     pub fn parse(&self, reader: &mut Reader, reg: &Registries) -> CmdResult<Arg> {
         let start = reader.cursor;
@@ -1197,23 +1448,11 @@ impl ArgType {
             ArgType::Bool => Arg::Bool(reader.read_boolean()?),
             ArgType::Integer { min, max } => {
                 let v = reader.read_int()?;
-                if v < *min {
-                    reader.cursor = start;
-                    return Err(CommandError::tr_at(
-                        "argument.integer.low",
-                        &[min, &v],
-                        reader,
-                    ));
-                }
-                if v > *max {
-                    reader.cursor = start;
-                    return Err(CommandError::tr_at(
-                        "argument.integer.big",
-                        &[max, &v],
-                        reader,
-                    ));
-                }
-                Arg::Int(v)
+                Arg::Int(check_bounds(v, *min, *max, "integer", start, reader)?)
+            }
+            ArgType::Long { min, max } => {
+                let v = reader.read_long()?;
+                Arg::Long(check_bounds(v, *min, *max, "long", start, reader)?)
             }
             ArgType::Float { min, max } => {
                 let v = reader.read_float()?;
@@ -1222,8 +1461,8 @@ impl ArgType {
                     return Err(CommandError::tr_at(
                         "argument.float.low",
                         &[
-                            &horizon_client_core::snbt::java_float(*min),
-                            &horizon_client_core::snbt::java_float(v),
+                            &horizon_core::java_number::float_to_string(*min),
+                            &horizon_core::java_number::float_to_string(v),
                         ],
                         reader,
                     ));
@@ -1233,8 +1472,8 @@ impl ArgType {
                     return Err(CommandError::tr_at(
                         "argument.float.big",
                         &[
-                            &horizon_client_core::snbt::java_float(*max),
-                            &horizon_client_core::snbt::java_float(v),
+                            &horizon_core::java_number::float_to_string(*max),
+                            &horizon_core::java_number::float_to_string(v),
                         ],
                         reader,
                     ));
@@ -1248,8 +1487,8 @@ impl ArgType {
                     return Err(CommandError::tr_at(
                         "argument.double.low",
                         &[
-                            &horizon_client_core::snbt::java_double(*min),
-                            &horizon_client_core::snbt::java_double(v),
+                            &horizon_core::java_number::double_to_string(*min),
+                            &horizon_core::java_number::double_to_string(v),
                         ],
                         reader,
                     ));
@@ -1259,8 +1498,8 @@ impl ArgType {
                     return Err(CommandError::tr_at(
                         "argument.double.big",
                         &[
-                            &horizon_client_core::snbt::java_double(*max),
-                            &horizon_client_core::snbt::java_double(v),
+                            &horizon_core::java_number::double_to_string(*max),
+                            &horizon_core::java_number::double_to_string(v),
                         ],
                         reader,
                     ));
@@ -1269,6 +1508,9 @@ impl ArgType {
             }
             ArgType::Word => Arg::Str(reader.read_unquoted_string().to_owned()),
             ArgType::Str => Arg::Str(reader.read_string()?),
+            // ResourceLocationArgument: the longest run of identifier characters, canonicalised
+            // to `namespace:path`; an upper-case or two-colon token is `argument.id.invalid`.
+            ArgType::Identifier => Arg::Str(read_id(reader)?),
             ArgType::Greedy => {
                 let s = reader.remaining().to_owned();
                 reader.cursor = reader.string.len();
@@ -1522,7 +1764,7 @@ impl ArgType {
                     .map(char::len_utf8)
                     .sum();
                 match (run > 0)
-                    .then(|| super::selector::java_uuid(&rest[..run]))
+                    .then(|| horizon_core::text::parse_java_uuid(&rest[..run]))
                     .flatten()
                 {
                     Some(_) => {
@@ -1713,15 +1955,12 @@ impl ArgType {
             ArgType::IntRange => Arg::IntRange(read_int_bounds(reader)?),
             ArgType::FloatRange => Arg::DoubleRange(read_double_bounds(reader)?),
             ArgType::Name(_) => Arg::Str(reader.read_string()?),
-            ArgType::Vec2 | ArgType::ColumnPos => {
-                let block = matches!(self, ArgType::ColumnPos);
-                let one = |reader: &mut Reader| {
-                    if block {
-                        parse_coord_int(reader)
-                    } else {
-                        // Vec2Argument.vec2(): integers are centred on the block.
-                        parse_coord_double(reader, true)
-                    }
+            ArgType::Vec2 { .. } | ArgType::ColumnPos => {
+                let one = |reader: &mut Reader| match self {
+                    ArgType::ColumnPos => parse_coord_int(reader),
+                    // Vec2Argument.vec2() centres integers on the block; vec2(false) does not.
+                    ArgType::Vec2 { center } => parse_coord_double(reader, *center),
+                    _ => unreachable!(),
                 };
                 let x = one(reader)?;
                 if !reader.can_read() || reader.peek() != ' ' {
@@ -1759,7 +1998,7 @@ impl ArgType {
                 let options = if reader.can_read() && reader.peek() == '{' {
                     super::snbt::parse_tag_argument(reader)?
                 } else {
-                    horizon_world::nbt::Tag::Compound(Default::default())
+                    horizon_core::nbt::Tag::Compound(Default::default())
                 };
                 if let Err(m) = particle_options(&id, &options, reg) {
                     return Err(CommandError::tr("particle.invalidOptions", &[&m]));
@@ -1818,6 +2057,10 @@ impl ArgType {
                 super::codec::resource_or_id(reader, reg, registry)?;
                 Arg::Resource(reader.string[start..reader.cursor].to_owned())
             }
+            ArgType::ServerLootTable => {
+                super::codec::resource_or_id_syntax(reader)?;
+                Arg::Resource(reader.string[start..reader.cursor].to_owned())
+            }
             ArgType::NbtPath => {
                 parse_nbt_path(reader)?;
                 Arg::Str(reader.string[start..reader.cursor].to_owned())
@@ -1838,6 +2081,52 @@ impl ArgType {
                             &[&name],
                             reader,
                         ));
+                    }
+                }
+            }
+            ArgType::Custom(custom) => {
+                let text = match custom.kind {
+                    CustomArgumentKind::Word => reader.read_unquoted_string().to_owned(),
+                    CustomArgumentKind::Greedy => {
+                        let text = reader.remaining().to_owned();
+                        reader.cursor = reader.string.len();
+                        text
+                    }
+                    CustomArgumentKind::Token => {
+                        let token = reader.read_token().to_owned();
+                        if token.is_empty() {
+                            return Err(CommandError::tr_at(
+                                "parsing.expected",
+                                &[&"a token"],
+                                reader,
+                            ));
+                        }
+                        token
+                    }
+                    CustomArgumentKind::Quotable => reader.read_string()?,
+                    CustomArgumentKind::Integer { min, max } => {
+                        let v = reader.read_int()?;
+                        check_bounds(v, min, max, "integer", start, reader)?;
+                        reader.string[start..reader.cursor].to_owned()
+                    }
+                    CustomArgumentKind::Long { min, max } => {
+                        let v = reader.read_long()?;
+                        check_bounds(v, min, max, "long", start, reader)?;
+                        reader.string[start..reader.cursor].to_owned()
+                    }
+                    CustomArgumentKind::Id => {
+                        read_identifier(reader)?;
+                        reader.string[start..reader.cursor].to_owned()
+                    }
+                };
+                match (custom.parse)(&text) {
+                    Ok(value) => Arg::Custom {
+                        kind: custom.id.clone(),
+                        value,
+                    },
+                    Err(message) => {
+                        reader.cursor = start;
+                        return Err(CommandError::at(message, reader));
                     }
                 }
             }
@@ -1984,7 +2273,7 @@ impl ArgType {
                     suggest_resources(builder, known, "");
                 }
             }
-            ArgType::Vec2 => suggest_coordinates(builder, reg, self, false),
+            ArgType::Vec2 { .. } => suggest_coordinates(builder, reg, self, false),
             ArgType::ColumnPos => suggest_coordinates(builder, reg, self, true),
             ArgType::Name(list) => {
                 let names = match *list {
@@ -2016,8 +2305,58 @@ impl ArgType {
             }
             ArgType::Anchor => builder.suggest_matching(["eyes", "feet"]),
             ArgType::Component | ArgType::Style | ArgType::NbtTag => super::snbt::suggest(builder),
-            ArgType::Swizzle | ArgType::Message | ArgType::Nbt => {}
+            ArgType::Swizzle | ArgType::Message | ArgType::Nbt | ArgType::ServerLootTable => {}
+            ArgType::Custom(custom) => {
+                let prefix = builder.remaining().to_owned();
+                for suggestion in (custom.suggest)(reg, &prefix) {
+                    // A suggestion may replace only the tail of the text argument, from its
+                    // offset: a completion for the token a greedy text is typing. One that
+                    // starts past the typed text or inside a character is left out rather than
+                    // panicking where the chat applies it (the game refuses it by name first).
+                    let start = match suggestion.replace_start {
+                        Some(offset)
+                            if offset <= prefix.len() && prefix.is_char_boundary(offset) =>
+                        {
+                            builder.start + offset
+                        }
+                        Some(_) => continue,
+                        None => builder.start,
+                    };
+                    match suggestion.tooltip {
+                        Some(tooltip) => {
+                            builder.suggest_at_tooltip(start, suggestion.text, tooltip)
+                        }
+                        None => builder.suggest_at(start, suggestion.text),
+                    }
+                }
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_float_bounds_avoids_double_rounding() {
+        // Strictly below the f32 midpoint 16777219.0 (between 16777218 and 16777220):
+        // f64 rounds up to 16777219.0 and casting to f32 then ties-to-even up to 16777220.0,
+        // whereas single-rounding Float.parseFloat lands on 16777218.0.
+        let boundary = "16777218.9999999999";
+        assert_eq!(
+            java_parse_double(boundary).map(|v| v as f32),
+            Some(16_777_220.0)
+        );
+        let mut reader = Reader::new(boundary);
+        assert_eq!(
+            read_float_bounds(&mut reader).unwrap(),
+            (Some(16_777_218.0), Some(16_777_218.0))
+        );
+        // Reject malformed bound tokens that read_bounds can slice.
+        assert_eq!(parse_float_bound("."), None);
+        assert_eq!(parse_float_bound("-."), None);
+        assert_eq!(parse_float_bound("1.2.3"), None);
     }
 }

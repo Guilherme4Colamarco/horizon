@@ -20,10 +20,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HORIZON_OFFLINE_BUILD: '1'
-  HORIZON_LAUNCHER_VERSION: ${{ inputs.version }}
-  HORIZON_LAUNCHER_TAG: offline-v${{ inputs.version }}
-  HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+  # The launcher keeps upstream's own version and tag (Cargo.toml): its code is upstream's, so it
+  # takes upstream's signed launcher updates like the official build. inputs.version only names
+  # the packages and the fork's offline-v release.
   HORIZON_TELEMETRY_URL: 'off'
 
 jobs:
@@ -62,6 +61,11 @@ jobs:
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       VERSION: ${{ inputs.version }}
+      # Microsoft sign-in (docs/microsoft-account.md): the fork's OWN Azure app, approved by Mojang,
+      # as the repository variable HORIZON_MSA_CLIENT_ID. Never Horizon's client ID
+      # (docs/forking.md#microsoft-sign-in-in-a-fork). Unset, the launcher can't sign in or play.
+      HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
+      PUBLISH: ${{ inputs.publish }}
       BIN: target/${{ matrix.target }}/release/${{ matrix.binary }}
     defaults:
       run:
@@ -74,6 +78,12 @@ jobs:
       - name: Validate package version
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Use numeric SemVer'; exit 1; }
+      - name: Require the fork's own Microsoft sign-in for a release
+        run: |
+          if [[ "$PUBLISH" == true && -z "$HORIZON_MSA_CLIENT_ID" ]]; then
+            echo 'HORIZON_MSA_CLIENT_ID is unset: these builds could not sign in or play. Register your own Azure app (docs/microsoft-account.md) before publishing.'
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -134,12 +144,21 @@ jobs:
     needs: build
     if: inputs.publish
     runs-on: ubuntu-latest
+    # RELEASE_SIGNING_KEY, if the fork sets one in this environment (tools/ci/new_release_key.sh),
+    # signs SHA256SUMS as SHA256SUMS.sig so people can check the packages by hand. Launchers don't
+    # read the fork's releases: they update from upstream's signed list.
+    environment: release
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci/sign_release.sh
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: offline-*
@@ -149,11 +168,11 @@ jobs:
         run: |
           cd dist
           rm -f horizon-offline
-          sha256sum * > SHA256SUMS
+          bash ../tools/ci/sign_release.sh "offline-v$VERSION" ./*
           cat > /tmp/offline-release-notes.md <<'NOTES'
-          Horizon Offline uses your own local Minecraft Java 26.3 installation without requiring a second Microsoft login. Game files are not included.
+          Horizon Offline packages the upstream Horizon launcher, unchanged, in more formats. It signs in with Microsoft and plays only with an account that owns Minecraft: Java Edition, like upstream; the sign-in stays saved in the system keyring. Game files are not included.
 
-          Launcher self-update is disabled in these builds so the upstream launcher cannot replace the offline changes. The engine still comes from upstream Horizon releases.
+          The launcher updates itself from upstream Horizon's signed releases, like the official build. SHA256SUMS lists every package (SHA256SUMS.sig when the fork's signing key is set).
 
           macOS bundles are ad-hoc signed, not Developer ID notarized. Linux packages require the distribution's graphics drivers. See the README for platform validation status.
           NOTES
